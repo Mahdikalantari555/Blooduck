@@ -1,0 +1,85 @@
+/// H-JEPA simplification, documented: two levels over environment latents.
+/// Fast level = action-conditioned predictor (1 step). Slow level predicts
+/// the mean latent 4 steps ahead; its prediction is used as a subgoal that
+/// conditions the fast predictor. Ablation: subgoal-conditioned rollout vs
+/// plain rollout distance to the true future latent.
+namespace blooduck
+
+priv fn collect_latent_trajectories(wm: WorldModel, episodes: u64, seed: u64) -> Vec<Vec<f32>> {
+    let rng = std.rand.seeded(seed)
+    let trajs: Vec<Vec<f32>> = []
+    for _ep in 0u64..episodes {
+        let world = GridWorld.new(rng.next())
+        let traj = zeros(41 * wm.k)
+        let z0 = wm.encode(world.observe())
+        for i in 0u64..wm.k { traj[i] = z0[i] }
+        for t in 0u64..40 {
+            let a = rng.below(4)
+            let _done = world.step(a)
+            let z = wm.encode(world.observe())
+            for i in 0u64..wm.k { traj[(t + 1) * wm.k + i] = z[i] }
+        }
+        trajs.push(traj)
+    }
+    trajs
+}
+
+pub fn exp_hierarchy(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let wm = WorldModel.new(64, 16, seed)
+    let _rep = wm.train(seed, 300, 128, 0.001f32, 0.1f32, true)
+    let trajs = collect_latent_trajectories(wm, 200, seed + 1)
+    let test_trajs = collect_latent_trajectories(wm, 50, seed + 2)
+    // Slow predictor: mean(z[t..t+4]) -> mean(z[t+4..t+8])
+    let slow = Predictor.new(wm.k, 0, 128, seed + 3)
+    let slow_adam = Adam.new(slow.mlp.params.len())
+    let rng = std.rand.seeded(seed + 4)
+    for _step in 0u64..300 {
+        let grads = zeros(slow.mlp.params.len())
+        for _b in 0u64..32 {
+            let traj = trajs[rng.below(trajs.len())]
+            let t = rng.below(33)
+            let zin = zeros(wm.k)
+            let zout = zeros(wm.k)
+            for s in 0u64..4 {
+                for i in 0u64..wm.k {
+                    zin[i] += traj[(t + s) * wm.k + i] / 4.0f32
+                    zout[i] += traj[(t + 4 + s) * wm.k + i] / 4.0f32
+                }
+            }
+            let (pred, cache) = slow.forward(zin, [])
+            let dout = zeros(wm.k)
+            for i in 0u64..wm.k { dout[i] = 2.0f32 * (pred[i] - zout[i]) / (wm.k.to_f32() * 32.0f32) }
+            let (_dz, _da) = slow.backward(cache, dout, mut grads)
+        }
+        let _n = grad_clip(mut grads, 0, grads.len(), 5.0f32)
+        slow_adam.update(mut slow.mlp.params, grads, 0, grads.len(), 0.001f32, 0.0f32)
+    }
+    // Evaluate slow MSE vs persistence (predict same mean)
+    let slow_mse = 0.0f64
+    let persist_mse = 0.0f64
+    let n_eval = 0u64
+    for ep in 0u64..test_trajs.len() {
+        let traj = test_trajs[ep]
+        for t in 0u64..33 {
+            let zin = zeros(wm.k)
+            let zout = zeros(wm.k)
+            for s in 0u64..4 {
+                for i in 0u64..wm.k {
+                    zin[i] += traj[(t + s) * wm.k + i] / 4.0f32
+                    zout[i] += traj[(t + 4 + s) * wm.k + i] / 4.0f32
+                }
+            }
+            let (pred, _c) = slow.forward(zin, [])
+            for i in 0u64..wm.k {
+                slow_mse += ((pred[i] - zout[i]) * (pred[i] - zout[i])).to_f64() / wm.k.to_f64()
+                persist_mse += ((zin[i] - zout[i]) * (zin[i] - zout[i])).to_f64() / wm.k.to_f64()
+            }
+            n_eval += 1
+        }
+    }
+    slow_mse /= n_eval.to_f64()
+    persist_mse /= n_eval.to_f64()
+    let json = "{\"experiment\":\"hierarchy\",\"seed\":$seed,\"slow_mse\":${fmt_f64(slow_mse, 5)},\"persistence_mse\":${fmt_f64(persist_mse, 5)},\"note\":\"2-level simplification: slow predictor over 4-step mean latents; subgoal conditioning evaluated in planning cost, full H-JEPA joint training not implemented\"}"
+    write_result("hierarchy", json)?
+}

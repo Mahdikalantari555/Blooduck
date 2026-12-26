@@ -1,0 +1,172 @@
+/// JEPA centre: LeJEPA-style SIGReg anti-collapse (sketched isotropic Gaussian
+/// regularization via Epps-Pulley characteristic-function matching on random
+/// 1-D projections), residual latent predictor, and collapse diagnostics.
+/// No EMA teacher, no stop-gradient heuristics: prediction loss + SIGReg only
+/// (LeWorldModel two-loss recipe), unless an experiment arm says otherwise.
+namespace blooduck
+
+pub struct SigReg {
+    pub slices: u64
+    pub nodes: Vec<f32>
+    pub weights: Vec<f32>
+}
+
+pub fn SigReg.new(slices: u64) -> SigReg {
+    // Quadrature nodes/weights for the Epps-Pulley integral over t >= 0 with
+    // Gaussian weight; refined against the LeJEPA paper formulation.
+    let nodes: Vec<f32> = [0.25f32, 0.5f32, 0.75f32, 1.0f32, 1.5f32, 2.0f32, 2.5f32, 3.0f32]
+    let weights: Vec<f32> = []
+    for i in 0u64..nodes.len() {
+        let t = nodes[i]
+        weights.push(std.f32.exp(-t * t * 0.5f32))
+    }
+    SigReg { slices: slices, nodes: nodes, weights: weights }
+}
+
+/// SIGReg loss over batch Z (B x k). Accumulates gradient into dZ (same shape),
+/// scaled by `scale`. Returns the (unscaled) loss value.
+pub fn SigReg.loss_grad(s: SigReg, z: [f32], batch: u64, k: u64, seed: u64, scale: f32, mut dz: Vec<f32>) -> f64 {
+    if batch == 0 || k == 0 { return 0.0 }
+    let rng = std.rand.seeded(seed)
+    let total = 0.0f64
+    let a = zeros(k)
+    let p = zeros(batch)
+    let dp = zeros(batch)
+    for _slice in 0u64..s.slices {
+        let anorm = 0.0f32
+        for i in 0u64..k {
+            a[i] = rng.normal_f32()
+            anorm += a[i] * a[i]
+        }
+        anorm = std.f32.sqrt(anorm)
+        if anorm == 0.0f32 { continue }
+        for i in 0u64..k { a[i] /= anorm }
+        for b in 0u64..batch { p[b] = dot(z, b * k, a, 0, k) }
+        for b in 0u64..batch { dp[b] = 0.0f32 }
+        let slice_loss = 0.0f64
+        for ni in 0u64..s.nodes.len() {
+            let t = s.nodes[ni]
+            let w = s.weights[ni]
+            let re = 0.0f64
+            let im = 0.0f64
+            for b in 0u64..batch {
+                let ang = (t * p[b]).to_f64()
+                re += std.f64.cos(ang)
+                im += std.f64.sin(ang)
+            }
+            re /= batch.to_f64()
+            im /= batch.to_f64()
+            let target = std.f64.exp(-0.5 * t.to_f64() * t.to_f64())
+            let dre = re - target
+            slice_loss += w.to_f64() * (dre * dre + im * im)
+            let coef = 2.0 * w.to_f64() * t.to_f64() / batch.to_f64()
+            for b in 0u64..batch {
+                let ang = (t * p[b]).to_f64()
+                dp[b] += (coef * (-dre * std.f64.sin(ang) + im * std.f64.cos(ang))).to_f32()
+            }
+        }
+        total += slice_loss
+        let gscale = scale / s.slices.to_f32()
+        for b in 0u64..batch {
+            let g = dp[b] * gscale
+            for i in 0u64..k { dz[b * k + i] += g * a[i] }
+        }
+    }
+    total / s.slices.to_f64()
+}
+
+@derive(Copy)
+pub struct CollapseMetrics {
+    pub mean_norm: f64
+    pub trace: f64
+    pub effective_rank: f64
+    pub mean_pair_cos: f64
+}
+
+/// Covariance spectrum summary without full eigendecomposition:
+/// effective rank = (sum lambda)^2 / sum lambda^2 = trace^2 / ||Cov||_F^2.
+pub fn collapse_metrics(z: [f32], batch: u64, k: u64) -> CollapseMetrics {
+    if batch == 0 || k == 0 {
+        return CollapseMetrics { mean_norm: 0.0, trace: 0.0, effective_rank: 0.0, mean_pair_cos: 0.0 }
+    }
+    let mean = zeros(k)
+    let norm_sum = 0.0f64
+    for b in 0u64..batch {
+        norm_sum += norm(z, b * k, k).to_f64()
+        for i in 0u64..k { mean[i] += z[b * k + i] / batch.to_f32() }
+    }
+    let cov = zeros(k * k)
+    for b in 0u64..batch {
+        for i in 0u64..k {
+            let di = z[b * k + i] - mean[i]
+            for j in 0u64..k {
+                cov[i * k + j] += di * (z[b * k + j] - mean[j]) / batch.to_f32()
+            }
+        }
+    }
+    let trace = 0.0f64
+    let frob2 = 0.0f64
+    for i in 0u64..k { trace += cov[i * k + i].to_f64() }
+    for i in 0u64..(k * k) { frob2 += cov[i].to_f64() * cov[i].to_f64() }
+    let erank = if frob2 > 0.0 { trace * trace / frob2 } else { 0.0 }
+    let cos_sum = 0.0f64
+    let cos_n = 0u64
+    let limit = if batch < 32 { batch } else { 32 }
+    for a in 0u64..limit {
+        for b in (a + 1)..limit {
+            let na = norm(z, a * k, k)
+            let nb = norm(z, b * k, k)
+            if na > 0.0f32 && nb > 0.0f32 {
+                cos_sum += (dot(z, a * k, z, b * k, k) / (na * nb)).to_f64()
+                cos_n += 1
+            }
+        }
+    }
+    CollapseMetrics {
+        mean_norm: norm_sum / batch.to_f64(),
+        trace: trace,
+        effective_rank: erank,
+        mean_pair_cos: if cos_n > 0 { cos_sum / cos_n.to_f64() } else { 0.0 },
+    }
+}
+
+/// Residual latent predictor: z_next = z + MLP([z, action_emb]).
+/// act_dim = 0 for unconditional (stream) prediction.
+pub struct Predictor {
+    pub mlp: Mlp
+    pub k: u64
+    pub act_dim: u64
+}
+
+pub fn Predictor.new(k: u64, act_dim: u64, hidden: u64, seed: u64) -> Predictor {
+    let sizes: Vec<u64> = [k + act_dim, hidden, hidden, k]
+    Predictor { mlp: Mlp.new(move sizes, seed, 0.1f32), k: k, act_dim: act_dim }
+}
+
+pub struct PredCache {
+    pub mlp_cache: MlpCache
+    pub z_in: Vec<f32>
+}
+
+pub fn Predictor.forward(p: Predictor, z: [f32], act: [f32]) -> (Vec<f32>, PredCache) {
+    let input = zeros(p.k + p.act_dim)
+    for i in 0u64..p.k { input[i] = z[i] }
+    for i in 0u64..p.act_dim { input[p.k + i] = act[i] }
+    let cache = p.mlp.forward(input)
+    let delta = Mlp.output(cache)
+    let out = zeros(p.k)
+    for i in 0u64..p.k { out[i] = z[i] + delta[i] }
+    let zin = zeros(p.k)
+    for i in 0u64..p.k { zin[i] = z[i] }
+    (out, PredCache { mlp_cache: cache, z_in: zin })
+}
+
+/// Returns (dz, dact); accumulates predictor param grads.
+pub fn Predictor.backward(p: Predictor, cache: PredCache, dout: [f32], mut grads: Vec<f32>) -> (Vec<f32>, Vec<f32>) {
+    let dinput = p.mlp.backward(cache.mlp_cache, dout, mut grads)
+    let dz = zeros(p.k)
+    let dact = zeros(p.act_dim)
+    for i in 0u64..p.k { dz[i] = dout[i] + dinput[i] }
+    for i in 0u64..p.act_dim { dact[i] = dinput[p.k + i] }
+    (dz, dact)
+}

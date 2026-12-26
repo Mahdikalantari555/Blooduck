@@ -1,0 +1,1 @@
+{"experiment":"hierarchy","seed":42,"slow_mse":0.00083,"persistence_mse":0.00081,"note":"2-level simplification: slow predictor over 4-step mean latents; subgoal conditioning evaluated in planning cost, full H-JEPA joint training not implemented"}

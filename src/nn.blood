@@ -1,0 +1,114 @@
+/// Small numeric helpers shared by every Blooduck module.
+/// All model code is plain Blood: no FFI, no BLAS, no network.
+namespace blooduck
+
+pub fn sigmoid(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        1.0f32 / (1.0f32 + std.f32.exp(-x))
+    } else {
+        let e = std.f32.exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+pub fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _i in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+pub fn filled(n: u64, x: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _i in 0u64..n { v.push(x) }
+    v
+}
+
+/// y[o] = bias[o] + sum_i w[o*cols+i] * x[xoff+i], written at y[yoff..yoff+rows].
+pub fn matvec(w: [f32], woff: u64, rows: u64, cols: u64, x: [f32], xoff: u64, bias: [f32], boff: u64, mut y: Vec<f32>, yoff: u64) {
+    for o in 0u64..rows {
+        let acc = bias[boff + o]
+        let base = woff + o * cols
+        for i in 0u64..cols { acc += w[base + i] * x[xoff + i] }
+        y[yoff + o] = acc
+    }
+}
+
+/// grad_w[o*cols+i] += dy[o] * x[i]; grad_bias[o] += dy[o]; dx[i] += sum_o w[o*cols+i]*dy[o].
+pub fn matvec_bwd(w: [f32], woff: u64, rows: u64, cols: u64, x: [f32], xoff: u64, dy: [f32], dyoff: u64, mut grads: Vec<f32>, boff: u64, mut dx: Vec<f32>, dxoff: u64) {
+    for o in 0u64..rows {
+        let g = dy[dyoff + o]
+        grads[boff + o] += g
+        let base = woff + o * cols
+        for i in 0u64..cols {
+            grads[base + i] += g * x[xoff + i]
+            dx[dxoff + i] += w[base + i] * g
+        }
+    }
+}
+
+/// RMSNorm forward: out[i] = gain[i] * u[i] / r, r = sqrt(mean(u^2)+eps). Returns r.
+pub fn rmsnorm(u: [f32], uoff: u64, gain: [f32], goff: u64, d: u64, mut out: Vec<f32>, ooff: u64) -> f32 {
+    let ss = 0.0f32
+    for i in 0u64..d { ss += u[uoff + i] * u[uoff + i] }
+    let r = std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+    for i in 0u64..d { out[ooff + i] = gain[goff + i] * u[uoff + i] / r }
+    r
+}
+
+/// RMSNorm backward. dout is grad wrt norm output; accumulates dgain and writes du (not accumulate).
+pub fn rmsnorm_bwd(u: [f32], uoff: u64, gain: [f32], goff: u64, d: u64, r: f32, dout: [f32], doff: u64, mut ggain: Vec<f32>, mut du: Vec<f32>, duoff: u64) {
+    let dot = 0.0f32
+    for i in 0u64..d {
+        let v = u[uoff + i] / r
+        ggain[goff + i] += dout[doff + i] * v
+        dot += dout[doff + i] * gain[goff + i] * v
+    }
+    let coef = dot / (d.to_f32() * r)
+    for i in 0u64..d {
+        let v = u[uoff + i] / r
+        du[duoff + i] = dout[doff + i] * gain[goff + i] / r - v * coef
+    }
+}
+
+pub fn dot(a: [f32], aoff: u64, b: [f32], boff: u64, n: u64) -> f32 {
+    let s = 0.0f32
+    for i in 0u64..n { s += a[aoff + i] * b[boff + i] }
+    s
+}
+
+pub fn norm(a: [f32], aoff: u64, n: u64) -> f32 {
+    std.f32.sqrt(dot(a, aoff, a, aoff, n))
+}
+
+/// CRC-32 (IEEE) over bytes, bitwise; used for checkpoint integrity.
+pub fn crc32(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u64..8 {
+            let mask = if (crc & 1u32) != 0u32 { 0xEDB88320u32 } else { 0u32 }
+            crc = (crc >> 1) ^ mask
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+pub fn fmt_f64(x: f64, digits: u64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale = std.f64.pow(10.0, digits.to_f64())
+    let scaled = std.f64.floor(ax * scale + 0.5)
+    let int_part = std.f64.floor(scaled / scale)
+    let frac_part = scaled - int_part * scale
+    let s: str = if neg { "-" } else { "" }
+    s.push("${int_part.to_u64()}")
+    if digits > 0 {
+        s.push(".")
+        let f = frac_part.to_u64()
+        let fs = "$f"
+        let pad = digits - fs.len()
+        for _i in 0u64..pad { s.push("0") }
+        s.push(fs)
+    }
+    s
+}

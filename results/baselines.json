@@ -1,0 +1,1 @@
+{"experiment":"baselines","seed":42,"heldout_bytes":111539,"unigram_nats":3.3475,"ppm4_nats_first20k":1.6570,"neural_nats":1.6245,"note":"neural = main checkpoint at time of run; -1 if absent"}

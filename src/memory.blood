@@ -1,0 +1,176 @@
+/// Episodic memory (RecaMem-inspired supporting component): bounded verbatim
+/// store, hashed n-gram keys, cosine+lexical retrieval, abstention threshold,
+/// utility eviction enforced in the write path, disk persistence.
+/// Retrieval is retrieval: it never changes model weights.
+namespace blooduck
+
+pub const KEY_DIM: u64 = 96
+
+pub struct Episode {
+    pub text: str
+    pub key: Vec<f32>
+    pub utility: f32
+    pub tick: u64
+    pub hits: u64
+}
+
+pub struct EpisodicMemory {
+    pub cap: u64
+    pub items: Vec<Episode>
+    pub tick: u64
+    pub evictions: u64
+}
+
+/// Deterministic hashed char-trigram embedding, L2-normalized.
+@overflow(wrap)
+pub fn ngram_key(text: str) -> Vec<f32> {
+    let key = zeros(KEY_DIM)
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() == 0 { return key }
+    let lower: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        lower.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    let n = lower.len()
+    for i in 0u64..n {
+        let h = 1469598103934665603u64
+        let span = if i + 3 <= n { 3u64 } else { n - i }
+        for j in 0u64..span {
+            h = (h ^ lower[i + j].to_u64()) * 1099511628211u64
+        }
+        let idx = h % KEY_DIM
+        let sign = if ((h >> 17) & 1u64) == 0u64 { 1.0f32 } else { -1.0f32 }
+        key[idx] += sign
+    }
+    let norm = norm(key, 0, KEY_DIM)
+    if norm > 0.0f32 {
+        for i in 0u64..KEY_DIM { key[i] /= norm }
+    }
+    key
+}
+
+pub fn EpisodicMemory.new(cap: u64) -> EpisodicMemory {
+    EpisodicMemory { cap: cap, items: [], tick: 0, evictions: 0 }
+}
+
+/// Insert with dedupe (exact text refresh) and hard bound. Returns true if new.
+pub fn EpisodicMemory.teach(mut mem: EpisodicMemory, text: str) -> bool {
+    mem.tick += 1
+    for i in 0u64..mem.items.len() {
+        if mem.items[i].text == text {
+            mem.items[i].utility += 1.0f32
+            mem.items[i].tick = mem.tick
+            return false
+        }
+    }
+    if mem.items.len() >= mem.cap && mem.items.len() > 0 {
+        // evict lowest utility, oldest on tie
+        let worst = 0u64
+        for i in 1u64..mem.items.len() {
+            let a = mem.items[i]
+            let b = mem.items[worst]
+            if a.utility < b.utility || (a.utility == b.utility && a.tick < b.tick) { worst = i }
+        }
+        let kept: Vec<Episode> = []
+        for i in 0u64..mem.items.len() {
+            if i != worst { kept.push(mem.items[i].clone()) }
+        }
+        mem.items = kept
+        mem.evictions += 1
+    }
+    mem.items.push(Episode { text: text.clone(), key: ngram_key(text), utility: 1.0f32, tick: mem.tick, hits: 0 })
+    true
+}
+
+pub struct RecallHit {
+    pub text: str
+    pub score: f32
+}
+
+/// Score = cosine(key) + 0.5 * token-overlap ratio. Abstains below threshold:
+/// returns empty vec rather than fabricating a recall.
+pub fn EpisodicMemory.recall(mut mem: EpisodicMemory, query: str, top_k: u64, threshold: f32) -> Vec<RecallHit> {
+    let qk = ngram_key(query)
+    let qtokens = query.trim().split(" ")
+    let scored: Vec<RecallHit> = []
+    let idxs: Vec<u64> = []
+    for i in 0u64..mem.items.len() {
+        let cos = dot(qk, 0, mem.items[i].key, 0, KEY_DIM)
+        let overlap = 0u64
+        let itokens = mem.items[i].text.trim().split(" ")
+        for a in 0u64..qtokens.len() {
+            if qtokens[a].len() < 3 { continue }
+            for b in 0u64..itokens.len() {
+                if qtokens[a] == itokens[b] { overlap += 1; break }
+            }
+        }
+        let ratio = if qtokens.len() > 0 { overlap.to_f32() / qtokens.len().to_f32() } else { 0.0f32 }
+        let score = cos + 0.5f32 * ratio
+        if score >= threshold {
+            scored.push(RecallHit { text: mem.items[i].text.clone(), score: score })
+            idxs.push(i)
+        }
+    }
+    // simple selection sort, descending (store is bounded and small)
+    for i in 0u64..scored.len() {
+        let best = i
+        for j in (i + 1)..scored.len() {
+            if scored[j].score > scored[best].score { best = j }
+        }
+        if best != i {
+            let t = scored[i].clone()
+            scored[i] = scored[best].clone()
+            scored[best] = t
+            let ti = idxs[i]
+            idxs[i] = idxs[best]
+            idxs[best] = ti
+        }
+    }
+    let out: Vec<RecallHit> = []
+    let take = if scored.len() < top_k { scored.len() } else { top_k }
+    for i in 0u64..take {
+        out.push(scored[i].clone())
+        mem.items[idxs[i]].hits += 1
+        mem.items[idxs[i]].utility += 0.25f32
+    }
+    out
+}
+
+/// Persistence: one episode per line, tab-separated utility/tick/text with
+/// newlines escaped as \n. Keys are recomputed on load (deterministic).
+pub fn EpisodicMemory.save(mem: EpisodicMemory, path: str) needs { std.sys.Fs } fails { CheckpointError } {
+    let s: str = "BDUKMEM1 cap=${mem.cap} tick=${mem.tick} evictions=${mem.evictions}\n"
+    for i in 0u64..mem.items.len() {
+        let e = mem.items[i]
+        let esc = e.text.replace("\n", "\\n").replace("\t", " ")
+        s.push("${e.utility}\t${e.tick}\t${e.hits}\t$esc\n")
+    }
+    try { std.sys.write_text(path, s)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write memory $path" },
+    }
+}
+
+pub fn EpisodicMemory.load(path: str, default_cap: u64) -> EpisodicMemory needs { std.sys.Fs } fails { CheckpointError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read memory $path" },
+        std.Malformed { .. } => fail CheckpointError { message: "memory file is not UTF-8: $path" },
+    }
+    let mem = EpisodicMemory.new(default_cap)
+    let lines = text.lines()
+    for li in 1u64..lines.len() {
+        let line = lines[li]
+        if line.len() == 0 { continue }
+        let parts = line.split("\t")
+        if parts.len() < 4 { continue }
+        let body = parts[3].replace("\\n", "\n")
+        mem.items.push(Episode {
+            text: body,
+            key: ngram_key(body),
+            utility: std.num.parse_f32(parts[0]) ?? 1.0f32,
+            tick: std.num.parse_u64(parts[1]) ?? 0,
+            hits: std.num.parse_u64(parts[2]) ?? 0,
+        })
+    }
+    mem
+}

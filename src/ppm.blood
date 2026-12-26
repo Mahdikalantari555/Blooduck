@@ -1,0 +1,67 @@
+/// PPM-style backoff n-gram baseline (classical expert / baseline, always
+/// labelled as such). Orders 0..4, add-alpha backoff smoothing.
+namespace blooduck
+
+pub struct Ppm {
+    pub order: u64
+    pub pair_counts: Map<u64, u64>
+    pub ctx_counts: Map<u64, u64>
+}
+
+@overflow(wrap)
+priv fn ctx_hash(data: [u8], end: u64, order: u64) -> u64 {
+    let h = 1469598103934665603u64 ^ (order * 1099511628211u64)
+    let start = if end >= order { end - order } else { 0 }
+    for i in start..end {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+pub fn Ppm.new(order: u64) -> Ppm {
+    Ppm { order: order, pair_counts: Map.new(), ctx_counts: Map.new() }
+}
+
+@overflow(wrap)
+pub fn Ppm.train(mut p: Ppm, data: [u8]) {
+    for pos in 0u64..data.len() {
+        for ord in 0u64..(p.order + 1) {
+            if pos < ord { continue }
+            let ctx = ctx_hash(data, pos, ord)
+            let pair = ctx * 257u64 + data[pos].to_u64()
+            p.pair_counts.insert(pair, (p.pair_counts.lookup(pair) ?? 0) + 1)
+            p.ctx_counts.insert(ctx, (p.ctx_counts.lookup(ctx) ?? 0) + 1)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ppm.prob(p: Ppm, data: [u8], pos: u64, ord: u64) -> f64 {
+    let alpha = 1.0f64
+    if ord == 0 {
+        let ctx = ctx_hash(data, pos, 0)
+        let pair = ctx * 257u64 + data[pos].to_u64()
+        let c = (p.pair_counts.lookup(pair) ?? 0).to_f64()
+        let total = (p.ctx_counts.lookup(ctx) ?? 0).to_f64()
+        return (c + alpha / 256.0) / (total + alpha)
+    }
+    let ctx = ctx_hash(data, pos, ord)
+    let pair = ctx * 257u64 + data[pos].to_u64()
+    let c = (p.pair_counts.lookup(pair) ?? 0).to_f64()
+    let total = (p.ctx_counts.lookup(ctx) ?? 0).to_f64()
+    let lower = p.prob(data, pos, ord - 1)
+    (c + alpha * lower) / (total + alpha)
+}
+
+/// Mean nats/byte on data (context from data itself, counts from training).
+pub fn Ppm.eval_loss(p: Ppm, data: [u8]) -> f64 {
+    let total = 0.0f64
+    let n = 0u64
+    for pos in 0u64..data.len() {
+        let ord = if pos < p.order { pos } else { p.order }
+        let prob = p.prob(data, pos, ord)
+        total += -std.f64.ln(std.f64.max(prob, 1.0e-12))
+        n += 1
+    }
+    if n > 0 { total / n.to_f64() } else { 0.0 }
+}

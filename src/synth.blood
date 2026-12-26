@@ -1,0 +1,79 @@
+/// Synthetic streams with known ground truth for continual-learning and
+/// good/bad-view experiments. Mechanism tests only — not capability claims.
+namespace blooduck
+
+/// Domain stream: 16-letter alphabet, domain-specific near-deterministic
+/// transition next = (cur*mult + add) mod 16 with 85% probability.
+pub fn domain_stream(domain: u64, n: u64, seed: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed + domain * 1000003)
+    let mults: Vec<u64> = [3u64, 5u64, 7u64, 11u64]
+    let adds: Vec<u64> = [1u64, 4u64, 9u64, 6u64]
+    let mult = mults[domain % 4]
+    let add = adds[domain % 4]
+    let out: Vec<u8> = []
+    let cur = rng.below(16)
+    for i in 0u64..n {
+        if i > 0 && i % 9 == 8 {
+            out.push(32u8)
+            continue
+        }
+        out.push((97 + cur).to_u8())
+        if rng.unit() < 0.85 {
+            cur = (cur * mult + add) % 16
+        } else {
+            cur = rng.below(16)
+        }
+    }
+    out
+}
+
+pub const NAMES: str = "ada ben cy di eli fay gil hal ivy jon kim lux mel ned ora pam quinn rue sam tia uma val wes xan yara zed"
+pub const COLORS: str = "red blue green amber violet silver copper ivory scarlet teal"
+pub const FOODS: str = "figs rice plums oats honey dates pears beans"
+
+pub struct Fact {
+    pub name: str
+    pub color: str
+    pub food: str
+}
+
+pub fn make_facts(n: u64, seed: u64) -> Vec<Fact> {
+    let rng = std.rand.seeded(seed)
+    let names = NAMES.split(" ")
+    let colors = COLORS.split(" ")
+    let foods = FOODS.split(" ")
+    let out: Vec<Fact> = []
+    for i in 0u64..n {
+        out.push(Fact {
+            name: if i < names.len() { names[i].clone() } else { "${names[i % names.len()]}${i / names.len()}" },
+            color: colors[rng.below(colors.len())].clone(),
+            food: foods[rng.below(foods.len())].clone(),
+        })
+    }
+    out
+}
+
+/// Good view A: natural sentence rendering of a fact.
+pub fn fact_view_a(f: Fact) -> str {
+    "the ${f.name} is ${f.color} and likes ${f.food}."
+}
+
+/// Good view B: independent structured rendering of the same fact.
+pub fn fact_view_b(f: Fact) -> str {
+    "${f.name}: color=${f.color}, food=${f.food}."
+}
+
+/// Bad view: corruption of view A (word shuffle + masking), same observation.
+pub fn fact_view_bad(f: Fact, seed: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let words = fact_view_a(f).split(" ")
+    let out: Vec<str> = []
+    for i in 0u64..words.len() {
+        if rng.unit() < 0.3 {
+            out.push("###")
+        } else {
+            out.push(words[(i + 2) % words.len()].clone())
+        }
+    }
+    std.text.join(out, " ")
+}

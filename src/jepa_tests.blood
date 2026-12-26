@@ -1,0 +1,53 @@
+namespace blooduck
+
+test "sigreg gradient check" {
+    let batch = 16u64
+    let k = 8u64
+    let rng = std.rand.seeded(21)
+    let z = zeros(batch * k)
+    for i in 0u64..(batch * k) { z[i] = rng.normal_f32() * 0.7f32 }
+    let sig = SigReg.new(4)
+    let dz = zeros(batch * k)
+    let _loss = sig.loss_grad(z, batch, k, 99, 1.0f32, mut dz)
+    let eps = 0.002f32
+    let worst = 0.0f64
+    for _trial in 0u64..30 {
+        let idx = rng.below(batch * k)
+        let orig = z[idx]
+        z[idx] = orig + eps
+        let dzp = zeros(batch * k)
+        let lp = sig.loss_grad(z, batch, k, 99, 1.0f32, mut dzp)
+        z[idx] = orig - eps
+        let dzm = zeros(batch * k)
+        let lm = sig.loss_grad(z, batch, k, 99, 1.0f32, mut dzm)
+        z[idx] = orig
+        let numeric = (lp - lm) / (2.0 * eps.to_f64())
+        let analytic = dz[idx].to_f64()
+        let denom = std.f64.max(std.f64.max(if numeric < 0.0 { -numeric } else { numeric }, if analytic < 0.0 { -analytic } else { analytic }), 2.0e-3)
+        let rel = (if numeric > analytic { numeric - analytic } else { analytic - numeric }) / denom
+        if rel > worst { worst = rel }
+    }
+    assert worst < 0.02
+}
+
+test "sigreg prefers gaussian over collapsed" {
+    let batch = 128u64
+    let k = 16u64
+    let rng = std.rand.seeded(31)
+    let zg = zeros(batch * k)
+    for i in 0u64..(batch * k) { zg[i] = rng.normal_f32() }
+    let zc = zeros(batch * k)
+    for b in 0u64..batch {
+        for i in 0u64..k { zc[b * k + i] = 0.5f32 }
+    }
+    let sig = SigReg.new(16)
+    let dzg = zeros(batch * k)
+    let lg = sig.loss_grad(zg, batch, k, 5, 1.0f32, mut dzg)
+    let dzc = zeros(batch * k)
+    let lc = sig.loss_grad(zc, batch, k, 5, 1.0f32, mut dzc)
+    assert lg < lc
+    let mg = collapse_metrics(zg, batch, k)
+    let mc = collapse_metrics(zc, batch, k)
+    assert mg.effective_rank > 8.0
+    assert mc.effective_rank < 1.0
+}

@@ -1,0 +1,1 @@
+{"experiment":"memory_facts","seed":42,"facts":50,"recall_correct":48,"unknown_queries":20,"abstained":20,"note":"retrieval, not weight learning"}

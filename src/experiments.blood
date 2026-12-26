@@ -1,0 +1,305 @@
+/// Experiment suite. Every arm: fixed seeds, held-out evaluation, JSON output.
+/// Synthetic results are mechanism tests, not general-intelligence evidence.
+/// Retrieval is reported separately from weight learning.
+namespace blooduck
+
+priv fn write_result(name: str, json: str) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = "results/$name.json"
+    try { std.sys.write_text(path, json)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot write $path" },
+    }
+    out("$json\n")?
+}
+
+priv fn exp_baselines(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let data = read_data("data/tinyshakespeare.txt")?
+    let split = data.len() - data.len() / 10
+    let train_data = data.slice(0, split)
+    let held = data.slice(split, data.len())
+    // unigram
+    let counts = zeros(256)
+    for i in 0u64..train_data.len() { counts[train_data[i].to_u64()] += 1.0f32 }
+    let uni_loss = 0.0f64
+    for i in 0u64..held.len() {
+        let p = (counts[held[i].to_u64()].to_f64() + 1.0) / (train_data.len().to_f64() + 256.0)
+        uni_loss += -std.f64.ln(p)
+    }
+    uni_loss /= held.len().to_f64()
+    let ppm = Ppm.new(4)
+    ppm.train(train_data)
+    let ppm_loss = ppm.eval_loss(held.slice(0, 20000))
+    // neural: main checkpoint if present
+    let neural_loss = -1.0f64
+    let loaded = try { load_checkpoint("models/blooduck.bin")? } catch {
+        CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8 }, 0), adam: Adam.new(1), has_adam: false },
+    }
+    if loaded.model.cfg.d > 8 {
+        neural_loss = eval_loss(loaded.model, held, 128, 200)
+    }
+    let json = "{\"experiment\":\"baselines\",\"seed\":$seed,\"heldout_bytes\":${held.len()},\"unigram_nats\":${fmt_f64(uni_loss, 4)},\"ppm4_nats_first20k\":${fmt_f64(ppm_loss, 4)},\"neural_nats\":${fmt_f64(neural_loss, 4)},\"note\":\"neural = main checkpoint at time of run; -1 if absent\"}"
+    write_result("baselines", json)?
+}
+
+priv fn clone_model(m: Model) -> Model {
+    let c = Model.new(m.cfg, 0)
+    c.params = m.params.clone()
+    c.step = m.step
+    c
+}
+
+priv fn exp_continual(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let cfg = Config { d: 96, layers: 2, k: 64 }
+    let base = Model.new(cfg, seed)
+    let adam0 = Adam.new(cfg.param_count())
+    let d0 = domain_stream(0, 60000, seed)
+    let _rep = train_steps(mut base, mut adam0, d0, seed, 250, 8, 64, 0.003f32, 0.0001f32)
+    let held: Vec<Vec<u8>> = []
+    for d in 0u64..4 { held.push(domain_stream(d, 8000, seed + 555)) }
+    let arms: Vec<str> = ["frozen", "full_ft", "plasticity", "replay_sleep"]
+    let json: str = "{\"experiment\":\"continual\",\"seed\":$seed,\"arms\":{"
+    for arm_i in 0u64..arms.len() {
+        let m = clone_model(base)
+        let adam = Adam.new(cfg.param_count())
+        let losses: Vec<f64> = []
+        for d in 0u64..4 { losses.push(eval_loss(m, held[d], 64, 40)) }
+        let matrix: str = "[${fmt_f64(losses[0], 3)},${fmt_f64(losses[1], 3)},${fmt_f64(losses[2], 3)},${fmt_f64(losses[3], 3)}]"
+        for task in 1u64..4 {
+            let stream = domain_stream(task, 60000, seed + task)
+            if arms[arm_i] == "full_ft" {
+                let _r = train_steps(mut m, mut adam, stream, seed + task, 150, 8, 64, 0.003f32, 0.0001f32)
+            } else if arms[arm_i] == "plasticity" {
+                let anchor = m.params.clone()
+                let rng = std.rand.seeded(seed + task)
+                for _it in 0u64..300 {
+                    let start = rng.below(stream.len() - 200)
+                    let chunk = stream.slice(start, start + 128)
+                    let text = std.text.from_utf8(chunk) ?? ""
+                    let _tr = teach_text(mut m, anchor, text, 0.01f32, 0.5, 0.02f32, 0.001f32)
+                }
+            } else if arms[arm_i] == "replay_sleep" {
+                // rehearsal: mix previous domains into training stream
+                let mixed: Vec<u8> = []
+                for prev in 0u64..task {
+                    let s = domain_stream(prev, 20000, seed + prev)
+                    for i in 0u64..s.len() { mixed.push(s[i]) }
+                }
+                for i in 0u64..stream.len() { mixed.push(stream[i]) }
+                let _r = train_steps(mut m, mut adam, mixed, seed + task, 150, 8, 64, 0.003f32, 0.0001f32)
+                let _sr = sleep_consolidate(mut m, mut adam, mixed, held[0], seed + task, 30, 0.001f32, 0.0001f32)
+            }
+            let row: Vec<f64> = []
+            for d in 0u64..4 { row.push(eval_loss(m, held[d], 64, 40)) }
+            matrix.push(",[${fmt_f64(row[0], 3)},${fmt_f64(row[1], 3)},${fmt_f64(row[2], 3)},${fmt_f64(row[3], 3)}]")
+        }
+        if arm_i > 0 { json.push(",") }
+        json.push("\"${arms[arm_i]}\":[$matrix]")
+        std.sys.Stdio.eprintln("continual arm ${arms[arm_i]} done")
+    }
+    json.push("},\"note\":\"rows=after task 0..3, cols=heldout loss per domain; synthetic Markov domains\"}")
+    write_result("continual", json)?
+}
+
+priv fn chunk_latent_of(m: Model, text: str) -> Vec<f32> {
+    let bytes = std.bytes.of_str(text)
+    let inputs = bytes.slice(0, bytes.len() - 1)
+    let targets = bytes.slice(1, bytes.len())
+    let cache = m.forward(inputs, targets, [])
+    let out = zeros(m.cfg.k)
+    m.chunk_latent(cache, mut out, 0)
+    out
+}
+
+priv fn exp_jepa_views(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let arms: Vec<str> = ["none", "bad_view", "good_view"]
+    let json: str = "{\"experiment\":\"jepa_views\",\"seed\":$seed,\"arms\":{"
+    for arm_i in 0u64..arms.len() {
+        let cfg = Config { d: 96, layers: 2, k: 64 }
+        let m = Model.new(cfg, seed)
+        let adam = Adam.new(cfg.param_count())
+        let facts = make_facts(400, seed)
+        let rng = std.rand.seeded(seed + arm_i)
+        let steps = 200u64
+        let batch = 16u64
+        let lambda = 1.0f32
+        for _step in 0u64..steps {
+            let grads = zeros(cfg.param_count())
+            for _b in 0u64..batch {
+                let f = facts[rng.below(facts.len())]
+                let text_a = fact_view_a(f)
+                let bytes_a = std.bytes.of_str(text_a)
+                let in_a = bytes_a.slice(0, bytes_a.len() - 1)
+                let tg_a = bytes_a.slice(1, bytes_a.len())
+                let cache_a = m.forward(in_a, tg_a, [])
+                if arms[arm_i] == "none" {
+                    m.backward(cache_a, in_a, tg_a, [], [], mut grads)
+                } else {
+                    let text_b = if arms[arm_i] == "good_view" { fact_view_b(f) } else { fact_view_bad(f, rng.next()) }
+                    let bytes_b = std.bytes.of_str(text_b)
+                    let in_b = bytes_b.slice(0, bytes_b.len() - 1)
+                    let tg_b = bytes_b.slice(1, bytes_b.len())
+                    let cache_b = m.forward(in_b, tg_b, [])
+                    let za = zeros(cfg.k)
+                    let zb = zeros(cfg.k)
+                    m.chunk_latent(cache_a, mut za, 0)
+                    m.chunk_latent(cache_b, mut zb, 0)
+                    let dza = zeros(cfg.k)
+                    let dzb = zeros(cfg.k)
+                    for i in 0u64..cfg.k {
+                        let diff = za[i] - zb[i]
+                        dza[i] = lambda * 2.0f32 * diff / cfg.k.to_f32()
+                        dzb[i] = -dza[i]
+                    }
+                    let dh_a = m.chunk_latent_bwd(cache_a, dza, 0, mut grads)
+                    m.backward(cache_a, in_a, tg_a, [], dh_a, mut grads)
+                    let dh_b = m.chunk_latent_bwd(cache_b, dzb, 0, mut grads)
+                    // view B: alignment gradient only (no CE), scaled like A
+                    m.backward_scaled(cache_b, in_b, tg_b, [], dh_b, mut grads, 0.0f32)
+                }
+            }
+            let inv = 1.0f32 / batch.to_f32()
+            for i in 0u64..grads.len() { grads[i] *= inv }
+            let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+            adam.update(mut m.params, grads, 0, grads.len(), 0.003f32, 0.0001f32)
+        }
+        // held-out alignment: retrieval A->B among 50 unseen facts
+        let test_facts = make_facts(50, seed + 9999)
+        let za_all: Vec<Vec<f32>> = []
+        let zb_all: Vec<Vec<f32>> = []
+        for i in 0u64..test_facts.len() {
+            za_all.push(chunk_latent_of(m, fact_view_a(test_facts[i])))
+            zb_all.push(chunk_latent_of(m, fact_view_b(test_facts[i])))
+        }
+        let correct = 0u64
+        let cos_pos = 0.0f64
+        for i in 0u64..test_facts.len() {
+            let best = 0u64
+            let best_s = -1.0e9f32
+            for j in 0u64..test_facts.len() {
+                let s = dot(za_all[i], 0, zb_all[j], 0, cfg.k)
+                if s > best_s { best_s = s; best = j }
+            }
+            if best == i { correct += 1 }
+            let na = norm(za_all[i], 0, cfg.k)
+            let nb = norm(zb_all[i], 0, cfg.k)
+            if na > 0.0f32 && nb > 0.0f32 { cos_pos += (dot(za_all[i], 0, zb_all[i], 0, cfg.k) / (na * nb)).to_f64() }
+        }
+        // held-out CE on view A
+        let ce = 0.0f64
+        for i in 0u64..test_facts.len() {
+            let bytes = std.bytes.of_str(fact_view_a(test_facts[i]))
+            let cache = m.forward(bytes.slice(0, bytes.len() - 1), bytes.slice(1, bytes.len()), [])
+            ce += cache.loss
+        }
+        ce /= test_facts.len().to_f64()
+        if arm_i > 0 { json.push(",") }
+        json.push("\"${arms[arm_i]}\":{\"retrieval_acc\":${fmt_f64(correct.to_f64() / test_facts.len().to_f64(), 3)},\"cos_pos\":${fmt_f64(cos_pos / test_facts.len().to_f64(), 3)},\"heldout_ce\":${fmt_f64(ce, 3)}}")
+        std.sys.Stdio.eprintln("jepa_views arm ${arms[arm_i]} done")
+    }
+    json.push("},\"note\":\"alignment loss on chunk latents; bad=corrupted same view, good=independent rendering; CE on view A all arms; view B alignment-gradient only; alignment arms do ~2x encoder forwards (compute caveat in RESULTS)\"}")
+    write_result("jepa_views", json)?
+}
+
+priv fn exp_sigreg_env(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let steps = flag_u64(args, "--steps", 300)
+    let json: str = "{\"experiment\":\"sigreg_env\",\"seed\":$seed,\"steps\":$steps,\"arms\":{"
+    let lambdas: Vec<f32> = [0.0f32, 0.01f32, 0.1f32, 1.0f32, 0.1f32]
+    for arm_i in 0u64..5 {
+        let _use_sigreg = arm_i > 0
+        let wm = WorldModel.new(64, 16, seed)
+        let rep = wm.train_mode(seed, steps, 128, 0.001f32, lambdas[arm_i], if arm_i == 0 { 0 } else if arm_i == 4 { 2 } else { 1 })
+        // collapse metrics on encoded observations
+        let rng = std.rand.seeded(seed + 31337)
+        let batch = 256u64
+        let z = zeros(batch * wm.k)
+        for b in 0u64..batch {
+            let world = GridWorld.new(rng.next())
+            world.agent = rng.below(64)
+            let emb = wm.encode(world.observe())
+            for i in 0u64..wm.k { z[b * wm.k + i] = emb[i] }
+        }
+        let metrics = collapse_metrics(z, batch, wm.k)
+        let plan = eval_policy(wm, 0, 20, seed + 777, 50)
+        if arm_i > 0 { json.push(",") }
+        let name = if arm_i == 0 { "no_sigreg" } else if arm_i == 1 { "sigreg_0.01" } else if arm_i == 2 { "sigreg_0.1" } else if arm_i == 3 { "sigreg_1.0" } else { "sigreg_proj_0.1" }
+        json.push("\"$name\":{\"pred_loss\":${fmt_f64(rep.pred_loss, 5)},\"sigreg_loss\":${fmt_f64(rep.sigreg_loss, 5)},\"mean_norm\":${fmt_f64(metrics.mean_norm, 3)},\"trace\":${fmt_f64(metrics.trace, 3)},\"effective_rank\":${fmt_f64(metrics.effective_rank, 2)},\"mean_pair_cos\":${fmt_f64(metrics.mean_pair_cos, 3)},\"plan_success\":${plan.successes}/${plan.episodes},\"plan_mean_steps\":${fmt_f64(plan.mean_steps, 2)}}")
+        std.sys.Stdio.eprintln("sigreg_env arm $name done")
+    }
+    json.push("}}")
+    write_result("sigreg_env", json)?
+}
+
+priv fn exp_planning(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let steps = flag_u64(args, "--steps", 600)
+    let episodes = flag_u64(args, "--episodes", 30)
+    let wm = WorldModel.new(64, 16, seed)
+    let rep = wm.train(seed, steps, 128, 0.001f32, 0.1f32, !has_flag(args, "--no-sigreg"))
+    let planner = eval_policy(wm, 0, episodes, seed + 777, 50)
+    let random = eval_policy(wm, 1, episodes, seed + 777, 50)
+    let greedy = eval_policy(wm, 2, episodes, seed + 777, 50)
+    let json = "{\"experiment\":\"planning\",\"seed\":$seed,\"train_steps\":$steps,\"transitions\":${rep.transitions},\"pred_loss\":${fmt_f64(rep.pred_loss, 5)},\"episodes\":$episodes,\"oracle_mean_steps\":${fmt_f64(planner.mean_oracle, 2)},\"planner\":{\"success\":${planner.successes},\"mean_steps\":${fmt_f64(planner.mean_steps, 2)}},\"random\":{\"success\":${random.successes},\"mean_steps\":${fmt_f64(random.mean_steps, 2)}},\"greedy_manhattan\":{\"success\":${greedy.successes},\"mean_steps\":${fmt_f64(greedy.mean_steps, 2)}}}"
+    write_result("planning", json)?
+}
+
+priv fn exp_memory_facts(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let facts = make_facts(50, seed)
+    let mem = EpisodicMemory.new(20000)
+    for i in 0u64..facts.len() {
+        let _n = mem.teach(fact_view_a(facts[i]))
+    }
+    let correct = 0u64
+    for i in 0u64..facts.len() {
+        let q = "what color is ${facts[i].name} and what does ${facts[i].name} like"
+        let hits = mem.recall(q, 1, 0.3f32)
+        if hits.len() > 0 && hits[0].text.contains(facts[i].color) { correct += 1 }
+    }
+    let unknown = make_facts(20, seed + 4242)
+    let abstained = 0u64
+    for i in 0u64..unknown.len() {
+        let q = "what color is zz${unknown[i].name}qq and what does zz${unknown[i].name}qq like"
+        let hits = mem.recall(q, 1, 0.55f32)
+        if hits.len() == 0 { abstained += 1 }
+    }
+    let json = "{\"experiment\":\"memory_facts\",\"seed\":$seed,\"facts\":50,\"recall_correct\":$correct,\"unknown_queries\":20,\"abstained\":$abstained,\"note\":\"retrieval, not weight learning\"}"
+    write_result("memory_facts", json)?
+}
+
+pub fn cmd_experiment(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let name = if args.len() > 1 { args[1].clone() } else { "" }
+    match name {
+        "baselines" => exp_baselines(args)?,
+        "continual" => exp_continual(args)?,
+        "jepa-views" => exp_jepa_views(args)?,
+        "sigreg-env" => exp_sigreg_env(args)?,
+        "planning" => exp_planning(args)?,
+        "memory-facts" => exp_memory_facts(args)?,
+        "hierarchy" => exp_hierarchy(args)?,
+        "vl-head" => exp_vl_head(args)?,
+        _ => fail CliError { message: "unknown experiment $name (baselines|continual|jepa-views|sigreg-env|planning|memory-facts|hierarchy|vl-head)" },
+    }
+}
+
+pub fn cmd_demo(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let _unused = args.len()
+    out("Blooduck demo: latent planning in gridworld\n")?
+    let wm = WorldModel.new(64, 16, 42)
+    let rep = wm.train(42, 300, 128, 0.001f32, 0.1f32, true)
+    out("world model trained: pred_loss=${fmt_f64(rep.pred_loss, 5)} transitions=${rep.transitions}\n")?
+    let world = GridWorld.new(12345)
+    let oracle = world.bfs_distance(world.agent, world.goal)
+    out(world.render())?
+    let steps = 0u64
+    let done = false
+    while steps < 50 && !done {
+        let action = wm.plan_action(world, 10, 48, 3, 1000 + steps)
+        done = world.step(action)
+        steps += 1
+        out("step $steps action=$action agent=${world.agent} goal=${world.goal}\n")?
+    }
+    out(if done { "reached goal in $steps steps (oracle $oracle)\n" } else { "did not reach goal in $steps steps\n" })?
+}

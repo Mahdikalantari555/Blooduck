@@ -1,0 +1,74 @@
+/// Checkpoint format BDUK1: magic, config, step, params, optional Adam m/v,
+/// CRC-32 over everything before the final 4 bytes. Manifest-last discipline:
+/// write to path.tmp then rename is not available portably, so we write the
+/// full file in one call and verify CRC on every load.
+namespace blooduck
+
+pub struct CheckpointError {
+    pub message: str
+}
+
+pub fn save_checkpoint(path: str, m: Model, adam: Adam, with_adam: bool) needs { std.sys.Fs } fails { CheckpointError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("BDUK1")
+    b.push_u32_le(m.cfg.d.to_u32())
+    b.push_u32_le(m.cfg.layers.to_u32())
+    b.push_u32_le(m.cfg.k.to_u32())
+    b.push_u32_le((m.step & 0xFFFFFFFFu64).to_u32())
+    b.push_u32_le((m.step >> 32).to_u32())
+    b.push_u32_le(if with_adam { 1u32 } else { 0u32 })
+    for i in 0u64..m.params.len() { b.push_u32_le(m.params[i].to_bits()) }
+    if with_adam {
+        for i in 0u64..adam.m.len() { b.push_u32_le(adam.m[i].to_bits()) }
+        for i in 0u64..adam.v.len() { b.push_u32_le(adam.v[i].to_bits()) }
+        b.push_u32_le((adam.step & 0xFFFFFFFFu64).to_u32())
+        b.push_u32_le((adam.step >> 32).to_u32())
+    }
+    let crc = crc32(b.view_of())
+    b.push_u32_le(crc)
+    let bytes = std.bytes.Bytes.into_vec(move b)
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write checkpoint $path" },
+    }
+}
+
+pub struct Loaded {
+    pub model: Model
+    pub adam: Adam
+    pub has_adam: bool
+}
+
+pub fn load_checkpoint(path: str) -> Loaded needs { std.sys.Fs } fails { CheckpointError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read checkpoint $path" },
+    }
+    if data.len() < 33 { fail CheckpointError { message: "checkpoint too small: $path" } }
+    let stored_crc = std.bytes.load_u32_le(data, data.len() - 4)
+    let body = data.slice(0, data.len() - 4)
+    if crc32(body) != stored_crc { fail CheckpointError { message: "checkpoint CRC mismatch: $path" } }
+    let magic: Vec<u8> = [66u8, 68u8, 85u8, 75u8, 49u8]
+    for i in 0u64..5 {
+        if data[i] != magic[i] { fail CheckpointError { message: "bad checkpoint magic: $path" } }
+    }
+    let cfg = Config {
+        d: std.bytes.load_u32_le(data, 5).to_u64(),
+        layers: std.bytes.load_u32_le(data, 9).to_u64(),
+        k: std.bytes.load_u32_le(data, 13).to_u64(),
+    }
+    let step = std.bytes.load_u32_le(data, 17).to_u64() + (std.bytes.load_u32_le(data, 21).to_u64() << 32)
+    let with_adam = std.bytes.load_u32_le(data, 25) != 0u32
+    let n = cfg.param_count()
+    let expect = 29 + 4 * n + if with_adam { 8 * n + 8 } else { 0 } + 4
+    if data.len() != expect { fail CheckpointError { message: "checkpoint size mismatch: got ${data.len()} want $expect" } }
+    let m = Model.new(cfg, 0)
+    m.step = step
+    for i in 0u64..n { m.params[i] = std.f32.from_bits(std.bytes.load_u32_le(data, 29 + 4 * i)) }
+    let adam = Adam.new(n)
+    if with_adam {
+        let base = 29 + 4 * n
+        for i in 0u64..n { adam.m[i] = std.f32.from_bits(std.bytes.load_u32_le(data, base + 4 * i)) }
+        for i in 0u64..n { adam.v[i] = std.f32.from_bits(std.bytes.load_u32_le(data, base + 4 * n + 4 * i)) }
+        adam.step = std.bytes.load_u32_le(data, base + 8 * n).to_u64() + (std.bytes.load_u32_le(data, base + 8 * n + 4).to_u64() << 32)
+    }
+    Loaded { model: m, adam: adam, has_adam: with_adam }
+}

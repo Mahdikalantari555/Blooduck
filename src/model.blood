@@ -1,0 +1,325 @@
+/// Blooduck stream encoder: byte-level minGRU stack (Duckling-derived supporting
+/// component) with the proposal's defect fixes — biases everywhere, RMSNorm on
+/// layer inputs, no per-layer W_out, bounded tanh candidate. Flat parameter
+/// vector so Adam, checkpointing, anchor leash and plasticity ranges are trivial.
+///
+/// Layout: embed[256*d] | per layer: Wz[d*d] bz[d] Wc[d*d] bc[d] gain[d]
+///         | head_gain[d] head[256*d] head_bias[256] | proj[k*d] proj_bias[k]
+/// The plastic range (top layer + head + proj) is contiguous at the end.
+namespace blooduck
+
+@derive(Copy)
+pub struct Config {
+    pub d: u64
+    pub layers: u64
+    pub k: u64
+}
+
+pub fn Config.param_count(c: Config) -> u64 {
+    let d = c.d
+    256 * d + c.layers * (2 * d * d + 3 * d) + d + 256 * d + 256 + c.k * d + c.k
+}
+
+pub fn Config.embed_off(c: Config) -> u64 { 0 }
+pub fn Config.layer_off(c: Config, l: u64) -> u64 { 256 * c.d + l * (2 * c.d * c.d + 3 * c.d) }
+pub fn Config.head_gain_off(c: Config) -> u64 { 256 * c.d + c.layers * (2 * c.d * c.d + 3 * c.d) }
+pub fn Config.head_off(c: Config) -> u64 { c.head_gain_off() + c.d }
+pub fn Config.head_bias_off(c: Config) -> u64 { c.head_off() + 256 * c.d }
+pub fn Config.proj_off(c: Config) -> u64 { c.head_bias_off() + 256 }
+pub fn Config.proj_bias_off(c: Config) -> u64 { c.proj_off() + c.k * c.d }
+/// Start of the plastic range: top layer through the end.
+pub fn Config.plastic_off(c: Config) -> u64 { c.layer_off(c.layers - 1) }
+
+pub struct Model {
+    pub cfg: Config
+    pub params: Vec<f32>
+    pub step: u64
+}
+
+pub fn Model.new(cfg: Config, seed: u64) -> Model {
+    let rng = std.rand.seeded(seed)
+    let p = zeros(cfg.param_count())
+    let d = cfg.d
+    let sd_embed = 0.08f32
+    for i in 0u64..(256 * d) { p[i] = rng.normal_f32() * sd_embed }
+    for l in 0u64..cfg.layers {
+        let off = cfg.layer_off(l)
+        let sd = std.f32.sqrt(1.0f32 / d.to_f32())
+        for i in 0u64..(d * d) { p[off + i] = rng.normal_f32() * sd }
+        // bz: resting gate biased toward remembering (z small at init)
+        for i in 0u64..d { p[off + d * d + i] = -1.0f32 }
+        for i in 0u64..(d * d) { p[off + d * d + d + i] = rng.normal_f32() * sd }
+        for i in 0u64..d { p[off + 2 * d * d + 2 * d + i] = 1.0f32 }
+    }
+    let hg = cfg.head_gain_off()
+    for i in 0u64..d { p[hg + i] = 1.0f32 }
+    let sd_head = std.f32.sqrt(1.0f32 / d.to_f32()) * 0.5f32
+    for i in 0u64..(256 * d) { p[cfg.head_off() + i] = rng.normal_f32() * sd_head }
+    let sd_proj = std.f32.sqrt(1.0f32 / d.to_f32())
+    for i in 0u64..(cfg.k * d) { p[cfg.proj_off() + i] = rng.normal_f32() * sd_proj }
+    Model { cfg: cfg, params: p, step: 0 }
+}
+
+/// Forward cache for one sequence. All flat, sized T*L*d unless noted.
+pub struct Cache {
+    pub t: u64
+    pub u: Vec<f32>
+    pub un: Vec<f32>
+    pub r: Vec<f32>
+    pub z: Vec<f32>
+    pub cand: Vec<f32>
+    pub h: Vec<f32>
+    pub hn: Vec<f32>
+    pub r_head: Vec<f32>
+    pub probs: Vec<f32>
+    pub loss: f64
+}
+
+/// Forward over inputs[0..T], targets[0..T] (next-byte). h_init is L*d (zeros if empty).
+/// Returns cache with mean cross-entropy loss in nats/byte.
+pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Cache {
+    let cfg = m.cfg
+    let d = cfg.d
+    let layers = cfg.layers
+    let t = inputs.len()
+    let cache = Cache {
+        t: t,
+        u: zeros(t * layers * d), un: zeros(t * layers * d), r: zeros(t * layers),
+        z: zeros(t * layers * d), cand: zeros(t * layers * d), h: zeros(t * layers * d),
+        hn: zeros(t * d), r_head: zeros(t), probs: zeros(t * 256), loss: 0.0,
+    }
+    let logits = zeros(256)
+    let az = zeros(d)
+    let ac = zeros(d)
+    let total_loss = 0.0f64
+    for tt in 0u64..t {
+        for l in 0u64..layers {
+            let off = cfg.layer_off(l)
+            let slot = (tt * layers + l) * d
+            if l == 0 {
+                let eoff = inputs[tt].to_u64() * d
+                for i in 0u64..d { cache.u[slot + i] = m.params[eoff + i] }
+            } else {
+                let prev = (tt * layers + l - 1) * d
+                for i in 0u64..d { cache.u[slot + i] = cache.h[prev + i] }
+            }
+            cache.r[tt * layers + l] = rmsnorm(cache.u, slot, m.params, off + 2 * d * d + 2 * d, d, mut cache.un, slot)
+            matvec(m.params, off, d, d, cache.un, slot, m.params, off + d * d, mut az, 0)
+            matvec(m.params, off + d * d + d, d, d, cache.un, slot, m.params, off + 2 * d * d + d, mut ac, 0)
+            for i in 0u64..d {
+                let zz = sigmoid(az[i])
+                let cc = std.f32.tanh(ac[i])
+                cache.z[slot + i] = zz
+                cache.cand[slot + i] = cc
+                let hprev = if tt == 0 {
+                    if h_init.len() == layers * d { h_init[l * d + i] } else { 0.0f32 }
+                } else {
+                    cache.h[((tt - 1) * layers + l) * d + i]
+                }
+                cache.h[slot + i] = (1.0f32 - zz) * hprev + zz * cc
+            }
+        }
+        let hslot = (tt * layers + layers - 1) * d
+        cache.r_head[tt] = rmsnorm(cache.h, hslot, m.params, cfg.head_gain_off(), d, mut cache.hn, tt * d)
+        matvec(m.params, cfg.head_off(), 256, d, cache.hn, tt * d, m.params, cfg.head_bias_off(), mut logits, 0)
+        let mx = logits[0]
+        for i in 1u64..256 { if logits[i] > mx { mx = logits[i] } }
+        let sum = 0.0f64
+        for i in 0u64..256 {
+            let e = std.f64.exp((logits[i] - mx).to_f64())
+            cache.probs[tt * 256 + i] = e.to_f32()
+            sum += e
+        }
+        for i in 0u64..256 { cache.probs[tt * 256 + i] = (cache.probs[tt * 256 + i].to_f64() / sum).to_f32() }
+        let p_target = cache.probs[tt * 256 + targets[tt].to_u64()].to_f64()
+        total_loss += -std.f64.ln(std.f64.max(p_target, 1.0e-12))
+    }
+    cache.loss = if t > 0 { total_loss / t.to_f64() } else { 0.0 }
+    cache
+}
+
+/// Backward: accumulate gradients into grads (same layout as params).
+/// dh_extra: optional T*d extra gradient on top-layer h (JEPA path); empty = none.
+/// Loss gradient is mean-CE (1/T scaling), matching Cache.loss.
+pub fn Model.backward(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>) {
+    m.backward_scaled(cache, inputs, targets, h_init, dh_extra, mut grads, 1.0f32)
+}
+
+/// Backward with CE term scaled (0 = latent-gradient only, for JEPA view B).
+pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>, ce_scale: f32) {
+    let cfg = m.cfg
+    let d = cfg.d
+    let layers = cfg.layers
+    let t = cache.t
+    if t == 0 { return }
+    let inv_t = (1.0 / t.to_f64()).to_f32() * ce_scale
+    let dh_next = zeros(layers * d)
+    let dlogits = zeros(256)
+    let dhn = zeros(d)
+    let dh_head = zeros(d)
+    let du_above = zeros(d)
+    let dun = zeros(d)
+    let du = zeros(d)
+    let daz = zeros(d)
+    let dac = zeros(d)
+    let dh = zeros(d)
+    let tt = t
+    while tt > 0 {
+        tt -= 1
+        for i in 0u64..256 { dlogits[i] = cache.probs[tt * 256 + i] * inv_t }
+        dlogits[targets[tt].to_u64()] -= inv_t
+        for i in 0u64..d { dhn[i] = 0.0f32 }
+        matvec_bwd(m.params, cfg.head_off(), 256, d, cache.hn, tt * d, dlogits, 0, mut grads, cfg.head_bias_off(), mut dhn, 0)
+        let hslot = (tt * layers + layers - 1) * d
+        rmsnorm_bwd(cache.h, hslot, m.params, cfg.head_gain_off(), d, cache.r_head[tt], dhn, 0, mut grads, mut dh_head, 0)
+        let l = layers
+        while l > 0 {
+            l -= 1
+            let off = cfg.layer_off(l)
+            let slot = (tt * layers + l) * d
+            for i in 0u64..d {
+                let extra = if l == layers - 1 {
+                    let e = dh_head[i]
+                    if dh_extra.len() == t * d { e += dh_extra[tt * d + i] }
+                    e
+                } else {
+                    du_above[i]
+                }
+                dh[i] = dh_next[l * d + i] + extra
+            }
+            for i in 0u64..d {
+                let zz = cache.z[slot + i]
+                let cc = cache.cand[slot + i]
+                let hprev = if tt == 0 {
+                    if h_init.len() == layers * d { h_init[l * d + i] } else { 0.0f32 }
+                } else {
+                    cache.h[((tt - 1) * layers + l) * d + i]
+                }
+                let dz = dh[i] * (cc - hprev)
+                let dc = dh[i] * zz
+                dh_next[l * d + i] = dh[i] * (1.0f32 - zz)
+                daz[i] = dz * zz * (1.0f32 - zz)
+                dac[i] = dc * (1.0f32 - cc * cc)
+            }
+            for i in 0u64..d { dun[i] = 0.0f32 }
+            matvec_bwd(m.params, off, d, d, cache.un, slot, daz, 0, mut grads, off + d * d, mut dun, 0)
+            matvec_bwd(m.params, off + d * d + d, d, d, cache.un, slot, dac, 0, mut grads, off + 2 * d * d + d, mut dun, 0)
+            rmsnorm_bwd(cache.u, slot, m.params, off + 2 * d * d + 2 * d, d, cache.r[tt * layers + l], dun, 0, mut grads, mut du, 0)
+            if l == 0 {
+                let eoff = inputs[tt].to_u64() * d
+                for i in 0u64..d { grads[eoff + i] += du[i] }
+            } else {
+                for i in 0u64..d { du_above[i] = du[i] }
+            }
+        }
+    }
+}
+
+/// One streaming step: state is L*d, updated in place; returns logits (256).
+pub fn Model.step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
+    let cfg = m.cfg
+    let d = cfg.d
+    let u = zeros(d)
+    let un = zeros(d)
+    let az = zeros(d)
+    let ac = zeros(d)
+    let inp = zeros(d)
+    for i in 0u64..d { inp[i] = m.params[byte.to_u64() * d + i] }
+    for l in 0u64..cfg.layers {
+        let off = cfg.layer_off(l)
+        for i in 0u64..d { u[i] = inp[i] }
+        let _r = rmsnorm(u, 0, m.params, off + 2 * d * d + 2 * d, d, mut un, 0)
+        matvec(m.params, off, d, d, un, 0, m.params, off + d * d, mut az, 0)
+        matvec(m.params, off + d * d + d, d, d, un, 0, m.params, off + 2 * d * d + d, mut ac, 0)
+        for i in 0u64..d {
+            let zz = sigmoid(az[i])
+            let cc = std.f32.tanh(ac[i])
+            state[l * d + i] = (1.0f32 - zz) * state[l * d + i] + zz * cc
+            inp[i] = state[l * d + i]
+        }
+    }
+    let hn = zeros(d)
+    let _rh = rmsnorm(state, (cfg.layers - 1) * d, m.params, cfg.head_gain_off(), d, mut hn, 0)
+    let logits = zeros(256)
+    matvec(m.params, cfg.head_off(), 256, d, hn, 0, m.params, cfg.head_bias_off(), mut logits, 0)
+    logits
+}
+
+/// Chunk latent: proj(mean of top-layer h over the cache) -> k-dim.
+pub fn Model.chunk_latent(m: Model, cache: Cache, mut out: Vec<f32>, ooff: u64) {
+    let cfg = m.cfg
+    let d = cfg.d
+    let mean = zeros(d)
+    for tt in 0u64..cache.t {
+        let slot = (tt * cfg.layers + cfg.layers - 1) * d
+        for i in 0u64..d { mean[i] += cache.h[slot + i] }
+    }
+    if cache.t > 0 {
+        let inv = 1.0f32 / cache.t.to_f32()
+        for i in 0u64..d { mean[i] *= inv }
+    }
+    matvec(m.params, cfg.proj_off(), cfg.k, d, mean, 0, m.params, cfg.proj_bias_off(), mut out, ooff)
+}
+
+/// Gradient of a scalar loss wrt chunk latent -> dh_extra (T*d) + proj grads.
+pub fn Model.chunk_latent_bwd(m: Model, cache: Cache, dlatent: [f32], doff: u64, mut grads: Vec<f32>) -> Vec<f32> {
+    let cfg = m.cfg
+    let d = cfg.d
+    let mean = zeros(d)
+    for tt in 0u64..cache.t {
+        let slot = (tt * cfg.layers + cfg.layers - 1) * d
+        for i in 0u64..d { mean[i] += cache.h[slot + i] }
+    }
+    if cache.t > 0 {
+        let inv = 1.0f32 / cache.t.to_f32()
+        for i in 0u64..d { mean[i] *= inv }
+    }
+    let dmean = zeros(d)
+    matvec_bwd(m.params, cfg.proj_off(), cfg.k, d, mean, 0, dlatent, doff, mut grads, cfg.proj_bias_off(), mut dmean, 0)
+    let dh_extra = zeros(cache.t * d)
+    if cache.t > 0 {
+        let inv = 1.0f32 / cache.t.to_f32()
+        for tt in 0u64..cache.t {
+            for i in 0u64..d { dh_extra[tt * d + i] = dmean[i] * inv }
+        }
+    }
+    dh_extra
+}
+
+pub struct Adam {
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+    pub step: u64
+}
+
+pub fn Adam.new(n: u64) -> Adam {
+    Adam { m: zeros(n), v: zeros(n), step: 0 }
+}
+
+/// Adam update over params[start..end]. grads are consumed as-is (caller clips/scales).
+pub fn Adam.update(mut a: Adam, mut params: Vec<f32>, grads: [f32], start: u64, end: u64, lr: f32, wd: f32) {
+    a.step += 1
+    let b1 = 0.9f32
+    let b2 = 0.999f32
+    let bc1 = 1.0f32 - std.f32.pow(b1, a.step.to_f32())
+    let bc2 = 1.0f32 - std.f32.pow(b2, a.step.to_f32())
+    for i in start..end {
+        let g = grads[i] + wd * params[i]
+        a.m[i] = b1 * a.m[i] + (1.0f32 - b1) * g
+        a.v[i] = b2 * a.v[i] + (1.0f32 - b2) * g * g
+        let mh = a.m[i] / bc1
+        let vh = a.v[i] / bc2
+        params[i] -= lr * mh / (std.f32.sqrt(vh) + 1.0e-8f32)
+    }
+}
+
+pub fn grad_clip(mut grads: Vec<f32>, start: u64, end: u64, max_norm: f32) -> f32 {
+    let ss = 0.0f64
+    for i in start..end { ss += grads[i].to_f64() * grads[i].to_f64() }
+    let n = std.f64.sqrt(ss).to_f32()
+    if n > max_norm && n > 0.0f32 {
+        let scale = max_norm / n
+        for i in start..end { grads[i] *= scale }
+    }
+    n
+}

@@ -1,0 +1,293 @@
+/// Blooduck CLI: CPU JEPA world model in Blood.
+/// Subcommands: init train eval generate teach recall sleep bench info
+///              env-train env-plan experiment demo
+namespace blooduck
+
+priv const USAGE: str = "blooduck — CPU JEPA world model in Blood
+usage:
+  blooduck init [--model PATH] [--d N] [--layers N] [--k N] [--seed N]
+  blooduck train --data FILE [--model PATH] [--steps N] [--batch N] [--seq N] [--lr F] [--seed N] [--holdout-frac F]
+  blooduck eval --data FILE [--model PATH]
+  blooduck generate [--model PATH] [--prompt TEXT] [-n N] [--temp F] [--seed N]
+  blooduck teach --text TEXT [--model PATH] [--memory PATH] [--lr F]
+  blooduck recall --query TEXT [--memory PATH] [--threshold F]
+  blooduck sleep --data FILE [--model PATH] [--memory PATH] [--steps N]
+  blooduck bench [--model PATH]
+  blooduck info [--model PATH]
+  blooduck env-train [--steps N] [--seed N] [--no-sigreg]
+  blooduck env-plan [--steps N] [--episodes N] [--seed N]
+  blooduck experiment NAME [--out FILE] [--seed N]
+  blooduck demo
+defaults: --model models/blooduck.bin --memory models/memory.txt
+"
+
+pub struct CliError {
+    pub message: str
+}
+
+priv fn out(text: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot write to stdout" },
+    }
+}
+
+priv fn flag(args: [str], name: str, fallback: str) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fallback.clone()
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == name { return true }
+    }
+    false
+}
+
+priv fn flag_u64(args: [str], name: str, fallback: u64) -> u64 {
+    let v = flag(args, name, "")
+    if v.len() == 0 { fallback } else { std.num.parse_u64(v) ?? fallback }
+}
+
+priv fn flag_f32(args: [str], name: str, fallback: f32) -> f32 {
+    let v = flag(args, name, "")
+    if v.len() == 0 { fallback } else { std.num.parse_f32(v) ?? fallback }
+}
+
+priv fn flag_f64(args: [str], name: str, fallback: f64) -> f64 {
+    let v = flag(args, name, "")
+    if v.len() == 0 { fallback } else { std.num.parse_f64(v) ?? fallback }
+}
+
+priv fn read_data(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot read data file $path" },
+    }
+}
+
+priv fn load_or_fail(path: str) -> Loaded needs { std.sys.Fs } fails { CliError } {
+    try { load_checkpoint(path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+}
+
+priv fn save_or_fail(path: str, m: Model, adam: Adam, with_adam: bool) needs { std.sys.Fs } fails { CliError } {
+    try { save_checkpoint(path, m, adam, with_adam)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+}
+
+priv fn cmd_init(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let cfg = Config {
+        d: flag_u64(args, "--d", 192),
+        layers: flag_u64(args, "--layers", 3),
+        k: flag_u64(args, "--k", 128),
+    }
+    let m = Model.new(cfg, flag_u64(args, "--seed", 42))
+    let adam = Adam.new(cfg.param_count())
+    save_or_fail(path, m, adam, true)?
+    out("initialized $path d=${cfg.d} layers=${cfg.layers} k=${cfg.k} params=${cfg.param_count()}\n")?
+}
+
+priv fn cmd_train(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let data_path = flag(args, "--data", "data/tinyshakespeare.txt")
+    let steps = flag_u64(args, "--steps", 1000)
+    let batch = flag_u64(args, "--batch", 16)
+    let seq = flag_u64(args, "--seq", 128)
+    let lr = flag_f32(args, "--lr", 0.003f32)
+    let seed = flag_u64(args, "--seed", 42)
+    let holdout_frac = flag_f64(args, "--holdout-frac", 0.1)
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let adam = loaded.adam
+    let data = read_data(data_path)?
+    let split = data.len() - (data.len().to_f64() * holdout_frac).to_u64()
+    let train_data = data.slice(0, split)
+    let held = data.slice(split, data.len())
+    let eval_before = eval_loss(m, held, seq, 60)
+    out("train data=$data_path bytes=${data.len()} train_bytes=$split heldout_bytes=${held.len()} params=${m.cfg.param_count()} eval_before=${fmt_f64(eval_before, 4)} nats/byte (${fmt_f64(eval_before / 0.6931471805599453, 4)} bpb)\n")?
+    let chunk = 250u64
+    let done = 0u64
+    let t0 = std.perf.now_ns()
+    while done < steps {
+        let n = if steps - done < chunk { steps - done } else { chunk }
+        let rep = train_steps(mut m, mut adam, train_data, seed + done, n, batch, seq, lr, 0.0001f32)
+        done += n
+        let ev = eval_loss(m, held, seq, 60)
+        let elapsed = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("step ${m.step} train_loss=${fmt_f64(rep.loss, 4)} heldout=${fmt_f64(ev, 4)} nats/byte bpb=${fmt_f64(ev / 0.6931471805599453, 4)} elapsed_s=${fmt_f64(elapsed, 1)}\n")?
+        save_or_fail(path, m, adam, true)?
+    }
+    let eval_after = eval_loss(m, held, seq, 200)
+    out("done steps=$steps bytes_seen=${steps * batch * seq} eval_before=${fmt_f64(eval_before, 4)} eval_after=${fmt_f64(eval_after, 4)} nats/byte bpb=${fmt_f64(eval_after / 0.6931471805599453, 4)} saved=$path\n")?
+}
+
+priv fn cmd_eval(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let data_path = flag(args, "--data", "data/tinyshakespeare.txt")
+    let loaded = load_or_fail(path)?
+    let data = read_data(data_path)?
+    let split = data.len() - data.len() / 10
+    let held = data.slice(split, data.len())
+    let ev = eval_loss(loaded.model, held, 128, 500)
+    out("heldout_loss=${fmt_f64(ev, 4)} nats/byte bpb=${fmt_f64(ev / 0.6931471805599453, 4)} perplexity=${fmt_f64(std.f64.exp(ev), 2)} windows=500\n")?
+}
+
+priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let loaded = load_or_fail(path)?
+    let prompt = flag(args, "--prompt", "ROMEO:\n")
+    let n = flag_u64(args, "-n", 300)
+    let temp = flag_f32(args, "--temp", 0.8f32)
+    let seed = flag_u64(args, "--seed", 7)
+    let t0 = std.perf.now_ns()
+    let text = generate(loaded.model, prompt, n, temp, seed)
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    out("$text\n")?
+    std.sys.Stdio.eprintln("[generated $n bytes in ${fmt_f64(secs, 3)}s = ${fmt_f64(n.to_f64() / secs, 1)} byte/s temp=$temp]")
+}
+
+priv fn cmd_teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let text = flag(args, "--text", "")
+    if text.len() == 0 { fail CliError { message: "teach needs --text TEXT" } }
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let anchor = m.params.clone()
+    let rep = teach_text(mut m, anchor, text, flag_f32(args, "--lr", 0.01f32), 1.0, 0.05f32, 0.001f32)
+    save_or_fail(path, m, loaded.adam, true)?
+    let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
+        CheckpointError { .. } => EpisodicMemory.new(20000),
+    }
+    let is_new = mem.teach(text)
+    try { mem.save(mem_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    out("taught new=$is_new plasticity_updated=${rep.updated} loss_before=${fmt_f64(rep.loss_before, 4)} loss_after=${fmt_f64(rep.loss_after, 4)} delta_norm=${fmt_f64(rep.delta_norm, 5)} memory_items=${mem.items.len()}\n")?
+}
+
+priv fn cmd_recall(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let query = flag(args, "--query", "")
+    if query.len() == 0 { fail CliError { message: "recall needs --query TEXT" } }
+    let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    let hits = mem.recall(query, 5, flag_f32(args, "--threshold", 0.35f32))
+    if hits.len() == 0 {
+        out("abstain: no episode above threshold\n")?
+    } else {
+        for i in 0u64..hits.len() {
+            out("[${fmt_f64(hits[i].score.to_f64(), 3)}] ${hits[i].text}\n")?
+        }
+    }
+}
+
+priv fn cmd_sleep(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let data_path = flag(args, "--data", "data/tinyshakespeare.txt")
+    let steps = flag_u64(args, "--steps", 100)
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let adam = loaded.adam
+    let data = read_data(data_path)?
+    let split = data.len() - data.len() / 10
+    // replay = episodic texts repeated + rehearsal slice of train data
+    let replay = std.bytes.Bytes.new()
+    let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
+        CheckpointError { .. } => EpisodicMemory.new(20000),
+    }
+    for _r in 0u64..20 {
+        for i in 0u64..mem.items.len() {
+            replay.push_str(mem.items[i].text)
+            replay.push_str("\n")
+        }
+    }
+    let rehearsal = data.slice(0, if split < 200000 { split } else { 200000 })
+    replay.push_bytes(rehearsal)
+    let replay_bytes = std.bytes.Bytes.into_vec(move replay)
+    let held = data.slice(split, data.len())
+    let rep = sleep_consolidate(mut m, mut adam, replay_bytes, held, 123, steps, 0.001f32, 0.0001f32)
+    save_or_fail(path, m, adam, true)?
+    out("sleep eval_before=${fmt_f64(rep.eval_before, 4)} eval_after=${fmt_f64(rep.eval_after, 4)} rolled_back=${rep.rolled_back} replay_bytes=${rep.replay_bytes} seconds=${fmt_f64(rep.seconds, 2)}\n")?
+}
+
+priv fn cmd_bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let state = zeros(m.cfg.layers * m.cfg.d)
+    let t0 = std.perf.now_ns()
+    let n = 2000u64
+    for i in 0u64..n {
+        let _logits = m.step((65 + (i % 26)).to_u8(), mut state)
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    out("forward ${fmt_f64(n.to_f64() / secs, 1)} byte/s (${fmt_f64(secs * 1000.0 / n.to_f64(), 3)} ms/byte) d=${m.cfg.d} layers=${m.cfg.layers} params=${m.cfg.param_count()}\n")?
+}
+
+priv fn cmd_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    out("model=$path d=${m.cfg.d} layers=${m.cfg.layers} k=${m.cfg.k} params=${m.cfg.param_count()} step=${m.step} has_adam=${loaded.has_adam} plastic_range=${m.cfg.plastic_off()}..${m.cfg.param_count()}\n")?
+}
+
+priv fn cmd_env_train(args: [str]) needs { std.sys.Stdio } fails { CliError } {
+    let steps = flag_u64(args, "--steps", 300)
+    let seed = flag_u64(args, "--seed", 42)
+    let use_sigreg = !has_flag(args, "--no-sigreg")
+    let wm = WorldModel.new(64, 16, seed)
+    let rep = wm.train(seed, steps, 128, 0.001f32, 0.1f32, use_sigreg)
+    out("env-train steps=$steps transitions=${rep.transitions} pred_loss=${fmt_f64(rep.pred_loss, 5)} sigreg_loss=${fmt_f64(rep.sigreg_loss, 5)} seconds=${fmt_f64(rep.seconds, 2)} use_sigreg=$use_sigreg\n")?
+}
+
+priv fn cmd_env_plan(args: [str]) needs { std.sys.Stdio } fails { CliError } {
+    let steps = flag_u64(args, "--steps", 300)
+    let episodes = flag_u64(args, "--episodes", 20)
+    let seed = flag_u64(args, "--seed", 42)
+    let wm = WorldModel.new(64, 16, seed)
+    let rep = wm.train(seed, steps, 128, 0.001f32, 0.1f32, !has_flag(args, "--no-sigreg"))
+    out("trained pred_loss=${fmt_f64(rep.pred_loss, 5)} sigreg=${fmt_f64(rep.sigreg_loss, 5)} transitions=${rep.transitions}\n")?
+    let planner = eval_policy(wm, 0, episodes, seed + 777, 50)
+    let random = eval_policy(wm, 1, episodes, seed + 777, 50)
+    let greedy = eval_policy(wm, 2, episodes, seed + 777, 50)
+    out("planner success=${planner.successes}/${planner.episodes} mean_steps=${fmt_f64(planner.mean_steps, 2)} oracle=${fmt_f64(planner.mean_oracle, 2)}\n")?
+    out("random  success=${random.successes}/${random.episodes} mean_steps=${fmt_f64(random.mean_steps, 2)}\n")?
+    out("greedy  success=${greedy.successes}/${greedy.episodes} mean_steps=${fmt_f64(greedy.mean_steps, 2)}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "help" }
+    try {
+        match command {
+            "init" => cmd_init(args)?,
+            "train" => cmd_train(args)?,
+            "eval" => cmd_eval(args)?,
+            "generate" => cmd_generate(args)?,
+            "teach" => cmd_teach(args)?,
+            "recall" => cmd_recall(args)?,
+            "sleep" => cmd_sleep(args)?,
+            "bench" => cmd_bench(args)?,
+            "info" => cmd_info(args)?,
+            "env-train" => cmd_env_train(args)?,
+            "env-plan" => cmd_env_plan(args)?,
+            "experiment" => cmd_experiment(args)?,
+            "demo" => cmd_demo(args)?,
+            "help" | "-h" | "--help" => out(USAGE)?,
+            _ => fail CliError { message: "unknown command $command\n$USAGE" },
+        }
+        0u8
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1u8
+        }
+    }
+}

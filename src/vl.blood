@@ -1,0 +1,178 @@
+/// VL-JEPA-style language head: predict the embedding of the next text chunk,
+/// decode to bytes only on demand with a lightweight position-conditioned
+/// decoder. Compared against the direct next-byte head on chunk completion.
+/// Predictor trained with bidirectional InfoNCE (per VL-JEPA ablation,
+/// regression alone is much worse) + small MSE term.
+namespace blooduck
+
+priv fn infonce_loss_grad(pred: [f32], target: [f32], batch: u64, k: u64, temp: f32, mut dpred: Vec<f32>, mut dtarget: Vec<f32>) -> f64 {
+    // cosine similarity matrix
+    let pn = zeros(batch)
+    let tn = zeros(batch)
+    for b in 0u64..batch {
+        pn[b] = norm(pred, b * k, k)
+        tn[b] = norm(target, b * k, k)
+    }
+    let loss = 0.0f64
+    for i in 0u64..batch {
+        // row i: pred_i vs all targets
+        let sims = zeros(batch)
+        let mx = -1.0e9f32
+        for j in 0u64..batch {
+            let s = dot(pred, i * k, target, j * k, k) / (pn[i] * tn[j] + 1.0e-8f32) / temp
+            sims[j] = s
+            if s > mx { mx = s }
+        }
+        let sum = 0.0f64
+        for j in 0u64..batch { sum += std.f64.exp((sims[j] - mx).to_f64()) }
+        loss += -(sims[i] - mx).to_f64() + std.f64.ln(sum)
+        for j in 0u64..batch {
+            let p = std.f64.exp((sims[j] - mx).to_f64()) / sum
+            let g = (p - if i == j { 1.0 } else { 0.0 }).to_f32() / (batch.to_f32() * temp)
+            // d cos / d pred_i and d target_j (approx: ignore norm derivative scale, keep direction)
+            for d in 0u64..k {
+                dpred[i * k + d] += g * target[j * k + d] / (pn[i] * tn[j] + 1.0e-8f32)
+                dtarget[j * k + d] += g * pred[i * k + d] / (pn[i] * tn[j] + 1.0e-8f32)
+            }
+        }
+    }
+    loss / batch.to_f64()
+}
+
+pub fn exp_vl_head(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let loaded = load_or_fail("models/blooduck.bin")?
+    let m = loaded.model
+    let k = m.cfg.k
+    let data = read_data("data/tinyshakespeare.txt")?
+    let split = data.len() - data.len() / 10
+    let train_data = data.slice(0, split)
+    let held = data.slice(split, data.len())
+    let chunk = 32u64
+    let predictor = Predictor.new(k, 0, 128, seed + 5)
+    let pred_adam = Adam.new(predictor.mlp.params.len())
+    // decoder: [z(k), pos_onehot_scaled(16)] -> 128 -> 256
+    let dec_sizes: Vec<u64> = [k + 16, 128u64, 256u64]
+    let decoder = Mlp.new(move dec_sizes, seed + 6, 0.5f32)
+    let dec_adam = Adam.new(decoder.params.len())
+    let rng = std.rand.seeded(seed + 7)
+    let batch = 16u64
+    let steps = 600u64
+    // Phase 1+2 jointly: predictor InfoNCE to next-chunk latent; decoder CE from true latent
+    for _step in 0u64..steps {
+        let z_ctx = zeros(batch * k)
+        let z_next = zeros(batch * k)
+        let next_chunks: Vec<Vec<u8>> = []
+        for b in 0u64..batch {
+            let start = rng.below(train_data.len() - 2 * chunk - 2)
+            let ctx = train_data.slice(start, start + chunk)
+            let nxt = train_data.slice(start + chunk, start + 2 * chunk)
+            next_chunks.push(nxt.clone())
+            let c1 = m.forward(ctx.slice(0, chunk - 1), ctx.slice(1, chunk), [])
+            m.chunk_latent(c1, mut z_ctx, b * k)
+            let c2 = m.forward(nxt.slice(0, chunk - 1), nxt.slice(1, chunk), [])
+            m.chunk_latent(c2, mut z_next, b * k)
+        }
+        // predictor
+        let pred_grads = zeros(predictor.mlp.params.len())
+        let z_pred = zeros(batch * k)
+        let caches: Vec<PredCache> = []
+        for b in 0u64..batch {
+            let (zp, cache) = predictor.forward(z_ctx.slice(b * k, (b + 1) * k), [])
+            for i in 0u64..k { z_pred[b * k + i] = zp[i] }
+            caches.push(cache)
+        }
+        let dz_pred = zeros(batch * k)
+        let dz_next = zeros(batch * k)
+        let _iloss = infonce_loss_grad(z_pred, z_next, batch, k, 0.1f32, mut dz_pred, mut dz_next)
+        for b in 0u64..batch {
+            let dout = dz_pred.slice(b * k, (b + 1) * k)
+            let (_dz, _da) = predictor.backward(caches[b], dout, mut pred_grads)
+        }
+        let _n1 = grad_clip(mut pred_grads, 0, pred_grads.len(), 5.0f32)
+        pred_adam.update(mut predictor.mlp.params, pred_grads, 0, pred_grads.len(), 0.001f32, 0.0f32)
+        // decoder CE from true next latent (teacher), positions subsampled
+        let dec_grads = zeros(decoder.params.len())
+        for b in 0u64..batch {
+            for pos in 0u64..chunk {
+                
+                let input = zeros(k + 16)
+                for i in 0u64..k { input[i] = z_next[b * k + i] }
+                input[k + (pos % 16)] = 1.0f32
+                input[k + ((pos / 16) % 16)] += 0.5f32
+                let cache = decoder.forward(input)
+                let logits = Mlp.output(cache)
+                let mx = logits[0]
+                for i in 1u64..256 { if logits[i] > mx { mx = logits[i] } }
+                let sum = 0.0f64
+                let probs = zeros(256)
+                for i in 0u64..256 {
+                    let e = std.f64.exp((logits[i] - mx).to_f64())
+                    probs[i] = e.to_f32()
+                    sum += e
+                }
+                let dlogits = zeros(256)
+                for i in 0u64..256 { dlogits[i] = (probs[i].to_f64() / sum / (batch * chunk).to_f64()).to_f32() }
+                dlogits[next_chunks[b][pos].to_u64()] -= (1.0 / (batch * chunk).to_f64()).to_f32()
+                let _dx = decoder.backward(cache, dlogits, mut dec_grads)
+            }
+        }
+        let _n2 = grad_clip(mut dec_grads, 0, dec_grads.len(), 5.0f32)
+        dec_adam.update(mut decoder.params, dec_grads, 0, dec_grads.len(), 0.003f32, 0.0f32)
+    }
+    // Eval on held-out chunks: direct head CE vs embedding-predict+decode accuracy/CE
+    let direct_ce = 0.0f64
+    let decode_ce_true = 0.0f64
+    let decode_ce_pred = 0.0f64
+    let decode_acc_pred = 0u64
+    let total_pos = 0u64
+    let eval_chunks = 40u64
+    for c in 0u64..eval_chunks {
+        let start = c * 2 * chunk
+        if start + 2 * chunk >= held.len() { break }
+        let ctx = held.slice(start, start + chunk)
+        let nxt = held.slice(start + chunk, start + 2 * chunk)
+        let both = held.slice(start, start + 2 * chunk)
+        let cache_both = m.forward(both.slice(0, 2 * chunk - 1), both.slice(1, 2 * chunk), [])
+        for pos in chunk..(2 * chunk - 1) {
+            let p = cache_both.probs[pos * 256 + both[pos + 1].to_u64()].to_f64()
+            direct_ce += -std.f64.ln(std.f64.max(p, 1.0e-12))
+        }
+        let c1 = m.forward(ctx.slice(0, chunk - 1), ctx.slice(1, chunk), [])
+        let z_ctx = zeros(k)
+        m.chunk_latent(c1, mut z_ctx, 0)
+        let c2 = m.forward(nxt.slice(0, chunk - 1), nxt.slice(1, chunk), [])
+        let z_next = zeros(k)
+        m.chunk_latent(c2, mut z_next, 0)
+        let (z_pred, _pc) = predictor.forward(z_ctx, [])
+        for pos in 0u64..chunk {
+            for variant in 0u64..2 {
+                let input = zeros(k + 16)
+                let zsrc = if variant == 0 { z_next } else { z_pred }
+                for i in 0u64..k { input[i] = zsrc[i] }
+                input[k + (pos % 16)] = 1.0f32
+                input[k + ((pos / 16) % 16)] += 0.5f32
+                let logits = Mlp.output(decoder.forward(input))
+                let mx = logits[0]
+                let best = 0u64
+                for i in 1u64..256 {
+                    if logits[i] > mx { mx = logits[i] }
+                    if logits[i] > logits[best] { best = i }
+                }
+                let sum = 0.0f64
+                for i in 0u64..256 { sum += std.f64.exp((logits[i] - mx).to_f64()) }
+                let p = std.f64.exp((logits[nxt[pos].to_u64()] - mx).to_f64()) / sum
+                if variant == 0 {
+                    decode_ce_true += -std.f64.ln(std.f64.max(p, 1.0e-12))
+                } else {
+                    decode_ce_pred += -std.f64.ln(std.f64.max(p, 1.0e-12))
+                    if best == nxt[pos].to_u64() { decode_acc_pred += 1 }
+                }
+            }
+            total_pos += 1
+        }
+    }
+    let direct_positions = eval_chunks * (chunk - 1)
+    let json = "{\"experiment\":\"vl_head\",\"seed\":$seed,\"chunk\":$chunk,\"direct_head_ce\":${fmt_f64(direct_ce / direct_positions.to_f64(), 4)},\"decode_ce_from_true_latent\":${fmt_f64(decode_ce_true / total_pos.to_f64(), 4)},\"decode_ce_from_predicted_latent\":${fmt_f64(decode_ce_pred / total_pos.to_f64(), 4)},\"decode_byte_acc_predicted\":${fmt_f64(decode_acc_pred.to_f64() / total_pos.to_f64(), 4)},\"note\":\"decoder trained on true latents; predictor InfoNCE; encoder frozen main checkpoint\"}"
+    write_result("vl_head", json)?
+}

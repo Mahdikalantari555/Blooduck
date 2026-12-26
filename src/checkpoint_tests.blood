@@ -1,0 +1,23 @@
+namespace blooduck
+
+test "checkpoint round trip" {
+    provide { std.sys.Host } {
+        let cfg = Config { d: 16, layers: 2, k: 8 }
+        let m = Model.new(cfg, 99)
+        m.step = 12345
+        let adam = Adam.new(cfg.param_count())
+        adam.step = 777
+        adam.m[0] = 0.25f32
+        let path = "/tmp/blooduck-ckpt-test.bin"
+        save_checkpoint(path, m, adam, true)?
+        let loaded = load_checkpoint(path)?
+        assert loaded.model.cfg.d == 16u64
+        assert loaded.model.step == 12345u64
+        assert loaded.adam.step == 777u64
+        assert loaded.has_adam
+        for i in 0u64..cfg.param_count() {
+            assert loaded.model.params[i] == m.params[i]
+        }
+        assert loaded.adam.m[0] == 0.25f32
+    }
+}

@@ -1,0 +1,12 @@
+train data=data/tinyshakespeare.txt bytes=1115394 train_bytes=1003855 heldout_bytes=111539 params=346368 eval_before=5.7022 nats/byte (8.2265 bpb)
+step 250 train_loss=1.7928 heldout=1.8329 nats/byte bpb=2.6444 elapsed_s=162.4
+step 500 train_loss=1.6508 heldout=1.7470 nats/byte bpb=2.5204 elapsed_s=328.7
+step 750 train_loss=1.5958 heldout=1.6855 nats/byte bpb=2.4316 elapsed_s=499.3
+step 1000 train_loss=1.5482 heldout=1.6379 nats/byte bpb=2.3630 elapsed_s=669.0
+step 1250 train_loss=1.5491 heldout=1.6272 nats/byte bpb=2.3476 elapsed_s=893.0
+step 1500 train_loss=1.5144 heldout=1.5757 nats/byte bpb=2.2733 elapsed_s=1134.8
+step 1750 train_loss=1.4947 heldout=1.5767 nats/byte bpb=2.2748 elapsed_s=1349.9
+step 2000 train_loss=1.5091 heldout=1.5674 nats/byte bpb=2.2613 elapsed_s=1725.9
+step 2250 train_loss=1.4993 heldout=1.5492 nats/byte bpb=2.2350 elapsed_s=1940.9
+step 2500 train_loss=1.4619 heldout=1.5581 nats/byte bpb=2.2478 elapsed_s=2066.2
+done steps=2500 bytes_seen=5120000 eval_before=5.7022 eval_after=1.6245 nats/byte bpb=2.3437 saved=models/blooduck.bin

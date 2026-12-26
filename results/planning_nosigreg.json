@@ -1,0 +1,1 @@
+{"experiment":"planning","seed":42,"train_steps":600,"transitions":76800,"pred_loss":0.00002,"episodes":30,"oracle_mean_steps":6.87,"planner":{"success":23,"mean_steps":20.57},"random":{"success":4,"mean_steps":47.80},"greedy_manhattan":{"success":14,"mean_steps":28.97}}

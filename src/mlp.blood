@@ -1,0 +1,87 @@
+/// Generic flat-parameter MLP (tanh hidden, linear output) used for the JEPA
+/// predictor, environment encoder, slow-level predictor and on-demand decoder.
+/// Param layout per layer: W[out*in] then bias[out]; grads share the layout.
+namespace blooduck
+
+pub struct Mlp {
+    pub sizes: Vec<u64>
+    pub params: Vec<f32>
+}
+
+pub fn Mlp.param_count(sizes: [u64]) -> u64 {
+    let n = 0u64
+    for l in 0u64..(sizes.len() - 1) { n += sizes[l + 1] * sizes[l] + sizes[l + 1] }
+    n
+}
+
+pub fn Mlp.layer_off(sizes: [u64], l: u64) -> u64 {
+    let n = 0u64
+    for j in 0u64..l { n += sizes[j + 1] * sizes[j] + sizes[j + 1] }
+    n
+}
+
+pub fn Mlp.new(move sizes: Vec<u64>, seed: u64, out_scale: f32) -> Mlp {
+    let rng = std.rand.seeded(seed)
+    let p = zeros(Mlp.param_count(sizes))
+    for l in 0u64..(sizes.len() - 1) {
+        let off = Mlp.layer_off(sizes, l)
+        let fan_in = sizes[l]
+        let fan_out = sizes[l + 1]
+        let last = l == sizes.len() - 2
+        let sd = std.f32.sqrt(2.0f32 / (fan_in + fan_out).to_f32()) * if last { out_scale } else { 1.0f32 }
+        for i in 0u64..(fan_out * fan_in) { p[off + i] = rng.normal_f32() * sd }
+    }
+    Mlp { sizes: sizes, params: p }
+}
+
+pub struct MlpCache {
+    pub acts: Vec<Vec<f32>>
+}
+
+pub fn Mlp.forward(m: Mlp, x: [f32]) -> MlpCache {
+    let acts: Vec<Vec<f32>> = []
+    let cur = zeros(m.sizes[0])
+    for i in 0u64..m.sizes[0] { cur[i] = x[i] }
+    acts.push(cur)
+    for l in 0u64..(m.sizes.len() - 1) {
+        let off = Mlp.layer_off(m.sizes, l)
+        let fan_in = m.sizes[l]
+        let fan_out = m.sizes[l + 1]
+        let out = zeros(fan_out)
+        matvec(m.params, off, fan_out, fan_in, acts[l], 0, m.params, off + fan_out * fan_in, mut out, 0)
+        if l < m.sizes.len() - 2 {
+            for i in 0u64..fan_out { out[i] = std.f32.tanh(out[i]) }
+        }
+        acts.push(out)
+    }
+    MlpCache { acts: acts }
+}
+
+pub fn Mlp.output(c: MlpCache) -> Vec<f32> {
+    c.acts[c.acts.len() - 1].clone()
+}
+
+/// Backward: dout grad wrt output; accumulates grads; returns dx.
+pub fn Mlp.backward(m: Mlp, c: MlpCache, dout: [f32], mut grads: Vec<f32>) -> Vec<f32> {
+    let layers = m.sizes.len() - 1
+    let dcur = zeros(m.sizes[layers])
+    for i in 0u64..m.sizes[layers] { dcur[i] = dout[i] }
+    let l = layers
+    while l > 0 {
+        l -= 1
+        let off = Mlp.layer_off(m.sizes, l)
+        let fan_in = m.sizes[l]
+        let fan_out = m.sizes[l + 1]
+        if l < layers - 1 {
+            // dcur currently grad wrt tanh output of layer l (acts[l+1] is post-tanh)
+            for i in 0u64..fan_out {
+                let a = c.acts[l + 1][i]
+                dcur[i] *= 1.0f32 - a * a
+            }
+        }
+        let dx = zeros(fan_in)
+        matvec_bwd(m.params, off, fan_out, fan_in, c.acts[l], 0, dcur, 0, mut grads, off + fan_out * fan_in, mut dx, 0)
+        dcur = dx
+    }
+    dcur
+}

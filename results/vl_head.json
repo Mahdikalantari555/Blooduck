@@ -1,0 +1,1 @@
+{"experiment":"vl_head","seed":42,"chunk":32,"direct_head_ce":1.5067,"decode_ce_from_true_latent":3.3372,"decode_ce_from_predicted_latent":3.3372,"decode_byte_acc_predicted":0.1438,"note":"decoder trained on true latents; predictor InfoNCE; encoder frozen main checkpoint"}

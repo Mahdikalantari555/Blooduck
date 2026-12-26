@@ -1,0 +1,47 @@
+namespace blooduck
+
+test "episodic memory bound and abstention" {
+    let mem = EpisodicMemory.new(3)
+    let _a = mem.teach("the capital of france is paris")
+    let _b = mem.teach("water boils at one hundred degrees")
+    let _c = mem.teach("the duck is named blooduck")
+    let _d = mem.teach("a fourth fact that forces eviction")
+    assert mem.items.len() == 3u64
+    assert mem.evictions == 1u64
+    let hits = mem.recall("what is the duck named", 2, 0.3f32)
+    assert hits.len() >= 1u64
+    let none = mem.recall("quantum chromodynamics lattice gauge", 2, 0.9f32)
+    assert none.len() == 0u64
+}
+
+test "mlp gradient check" {
+    let sizes: Vec<u64> = [5u64, 7u64, 3u64]
+    let m = Mlp.new(move sizes, 3, 1.0f32)
+    let x: Vec<f32> = [0.5f32, -1.0f32, 2.0f32, 0.25f32, -0.75f32]
+    let w: Vec<f32> = [1.0f32, -0.5f32, 2.0f32]
+    let cache = m.forward(x)
+    let grads = zeros(m.params.len())
+    let _dx = m.backward(cache, w, mut grads)
+    let rng = std.rand.seeded(11)
+    let eps = 0.002f32
+    let worst = 0.0f64
+    for _trial in 0u64..40 {
+        let idx = rng.below(m.params.len())
+        let orig = m.params[idx]
+        m.params[idx] = orig + eps
+        let op = Mlp.output(m.forward(x))
+        let lp = 0.0f64
+        for i in 0u64..3 { lp += (w[i] * op[i]).to_f64() }
+        m.params[idx] = orig - eps
+        let om = Mlp.output(m.forward(x))
+        let lm = 0.0f64
+        for i in 0u64..3 { lm += (w[i] * om[i]).to_f64() }
+        m.params[idx] = orig
+        let numeric = (lp - lm) / (2.0 * eps.to_f64())
+        let analytic = grads[idx].to_f64()
+        let denom = std.f64.max(std.f64.max(if numeric < 0.0 { -numeric } else { numeric }, if analytic < 0.0 { -analytic } else { analytic }), 2.0e-3)
+        let rel = (if numeric > analytic { numeric - analytic } else { analytic - numeric }) / denom
+        if rel > worst { worst = rel }
+    }
+    assert worst < 0.02
+}

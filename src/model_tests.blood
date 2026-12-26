@@ -1,0 +1,95 @@
+namespace blooduck
+
+test "gradient check tiny config" {
+    let cfg = Config { d: 8, layers: 2, k: 4 }
+    let m = Model.new(cfg, 42)
+    let inputs: Vec<u8> = [104u8, 101u8, 108u8, 108u8, 111u8]
+    let targets: Vec<u8> = [101u8, 108u8, 108u8, 111u8, 32u8]
+    let cache = m.forward(inputs, targets, [])
+    let grads = zeros(cfg.param_count())
+    m.backward(cache, inputs, targets, [], [], mut grads)
+    let rng = std.rand.seeded(7)
+    let eps = 0.002f32
+    let worst = 0.0f64
+    for _trial in 0u64..60 {
+        let idx = rng.below(cfg.param_count())
+        let orig = m.params[idx]
+        m.params[idx] = orig + eps
+        let lp = m.forward(inputs, targets, []).loss
+        m.params[idx] = orig - eps
+        let lm = m.forward(inputs, targets, []).loss
+        m.params[idx] = orig
+        let numeric = (lp - lm) / (2.0 * eps.to_f64())
+        let analytic = grads[idx].to_f64()
+        let denom = std.f64.max(std.f64.max(if numeric < 0.0 { -numeric } else { numeric }, if analytic < 0.0 { -analytic } else { analytic }), 2.0e-3)
+        let rel = (if numeric > analytic { numeric - analytic } else { analytic - numeric }) / denom
+        if rel > worst { worst = rel }
+    }
+    assert worst < 0.02
+}
+
+test "chunk latent gradient check" {
+    let cfg = Config { d: 8, layers: 2, k: 4 }
+    let m = Model.new(cfg, 123)
+    let inputs: Vec<u8> = [97u8, 98u8, 99u8, 100u8]
+    let targets: Vec<u8> = [98u8, 99u8, 100u8, 101u8]
+    let w: Vec<f32> = [0.3f32, -0.7f32, 1.1f32, 0.2f32]
+    let scalar_loss = 0.0f64
+    let cache0 = m.forward(inputs, targets, [])
+    let lat = zeros(cfg.k)
+    m.chunk_latent(cache0, mut lat, 0)
+    for i in 0u64..cfg.k { scalar_loss += (w[i] * lat[i]).to_f64() }
+    let grads = zeros(cfg.param_count())
+    let dh = m.chunk_latent_bwd(cache0, w, 0, mut grads)
+    m.backward(cache0, inputs, targets, [], dh, mut grads)
+    // subtract CE gradient contribution by checking a proj param (CE does not touch proj)
+    // and an embed param via combined loss = CE + w.latent
+    let rng = std.rand.seeded(9)
+    let eps = 0.002f32
+    let worst = 0.0f64
+    for _trial in 0u64..40 {
+        let idx = rng.below(cfg.param_count())
+        let orig = m.params[idx]
+        let combined = 0.0f64
+        m.params[idx] = orig + eps
+        let cp = m.forward(inputs, targets, [])
+        let latp = zeros(cfg.k)
+        m.chunk_latent(cp, mut latp, 0)
+        let lp = cp.loss
+        for i in 0u64..cfg.k { lp += (w[i] * latp[i]).to_f64() }
+        m.params[idx] = orig - eps
+        let cm = m.forward(inputs, targets, [])
+        let latm = zeros(cfg.k)
+        m.chunk_latent(cm, mut latm, 0)
+        let lm = cm.loss
+        for i in 0u64..cfg.k { lm += (w[i] * latm[i]).to_f64() }
+        m.params[idx] = orig
+        let numeric = (lp - lm) / (2.0 * eps.to_f64())
+        let analytic = grads[idx].to_f64()
+        let denom = std.f64.max(std.f64.max(if numeric < 0.0 { -numeric } else { numeric }, if analytic < 0.0 { -analytic } else { analytic }), 2.0e-3)
+        let rel = (if numeric > analytic { numeric - analytic } else { analytic - numeric }) / denom
+        if rel > worst { worst = rel }
+        combined += 0.0
+    }
+    assert worst < 0.02
+}
+
+test "step matches forward probs" {
+    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let m = Model.new(cfg, 5)
+    let inputs: Vec<u8> = [65u8, 66u8, 67u8]
+    let targets: Vec<u8> = [66u8, 67u8, 68u8]
+    let cache = m.forward(inputs, targets, [])
+    let state = zeros(cfg.layers * cfg.d)
+    let logits = zeros(256)
+    for tt in 0u64..3 { logits = m.step(inputs[tt], mut state) }
+    let mx = logits[0]
+    for i in 1u64..256 { if logits[i] > mx { mx = logits[i] } }
+    let sum = 0.0f64
+    for i in 0u64..256 { sum += std.f64.exp((logits[i] - mx).to_f64()) }
+    for i in 0u64..256 {
+        let p = std.f64.exp((logits[i] - mx).to_f64()) / sum
+        let q = cache.probs[2 * 256 + i].to_f64()
+        assert (if p > q { p - q } else { q - p }) < 1.0e-5
+    }
+}
