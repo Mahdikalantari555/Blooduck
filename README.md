@@ -77,3 +77,142 @@ See `RESULTS.md` for training/experiment numbers and `STATUS.md` for build state
 - Honest negatives: SIGReg hurt planning at every λ tried at this scale (no collapse
   without it here); VL-JEPA byte decoding from embedding failed (CE 3.34 vs direct 1.51);
   slow hierarchy level ≈ persistence. See RESULTS.md.
+
+## Stream training, decision support, GeoMind agent (2026-12-26 increment)
+
+```sh
+# online stream training: bounded chunks, checkpoint + resume, eval guard
+./blooduck stream --data big-corpus.txt --chunk 65536 --lr 0.0005 \
+  --eval-data data/tinyshakespeare.txt --checkpoint-every 4
+./blooduck stream --data big-corpus.txt --resume        # continue at saved offset
+cat user-data.txt | ./blooduck stream --stdin --lr 0.0005
+
+# decision support: rank options with margin/confidence/abstention
+./blooduck decide --context "ROMEO:" --option " I love thee" --option " zxqvkj wobble"
+./blooduck decide --context "to be or not" --options " to be| to flee| zxqvkj"
+
+# GeoMind agent core: one turn, structured JSON, persistent state
+./blooduck agent --input "remember that geomind runs on the cpu"
+./blooduck agent --input "what do you know about geomind?"
+./blooduck agent --input "decide: geomind should learn by | streaming | zxqvkj"
+./blooduck agent --input "plan: reach the goal"
+./blooduck agent --input "status"
+
+# measured evaluations (JSON in results/)
+./blooduck experiment stream    # adaptation vs retention under domain shift
+./blooduck experiment decide    # continuation + taught-fact benchmarks
+./blooduck experiment agent     # intent/slot/abstention/latency benchmark
+```
+
+Headline numbers (this VM, seed 42; detail + negatives in RESULTS.md):
+stream training ~3.5–4.1k byte/s with resume/rollback; domain-shift
+adaptation 7.84→0.95 nats with replay improving retention 4.15→3.33;
+decide 48/60 held-out continuation (unigram 34/60), taught-fact 33/50 with
+memory vs 26/50 without; agent 18/18 intent, 2/2 abstention, 0 ungrounded,
+p95 8.7ms excluding the in-turn world-model plan (2.5s).
+
+## Online learning during conversation (2026-12-26 increment)
+
+Agent turns can online-train weights on the conversation itself, in
+addition to episodic-memory writes. **Off by default** — conversation data
+is user data, so training on it is explicit consent, never silent:
+
+```sh
+./blooduck agent --input "remember that the zorblat is crimson" --learn
+./blooduck agent --input "what do you know about zorblat?"   # setting persisted
+./blooduck agent --input "status" --no-learn                 # turn off (persisted)
+./blooduck agent --reset-learn                               # restore pre-learn checkpoint
+```
+
+Mechanics: at most 4 plastic-range SGD steps/turn (hard cap 16,
+`--learn-steps`), surprise gate (`--learn-surprise`), small LR
+(`--learn-lr`, default 0.01), gradient clip, trust-region cap, anchor
+leash to the pre-learning checkpoint (`<model>.anchor`, created on the
+first learn turn together with a `<model>.prelearn` reset backup), and a
+probe guard: held-out probe loss (`--probe-data` tail) is scored
+before/after each turn and the turn's update is rolled back if it worsens
+beyond `--learn-probe-max-worsen` (default 0.05 nats). What trains is the
+user's turn (fact slot for `remember` turns); the grounded answer trains
+only with explicit `--learn-answer` (self-reinforcement risk). Learned
+weights are saved to the model checkpoint, so learning survives restart.
+Every reply JSON carries a `"learning"` object (updated/rolled_back/
+steps/losses/probe/delta/ms). Local only: the CLI has no network
+capability; conversation text trains the local checkpoint and lives in
+local memory/state files. To erase: `--reset-learn` restores weights;
+delete the memory/state files to erase episodic records.
+
+Measured (`experiment learn`, 10 novel facts × 3 conversation rounds,
+probes with episodic memory EMPTY = weights only): fact-completion NLL
+2.590 → 2.139, weights-only decide 4/10 → 8/10, identical after
+checkpoint save+reload; recall with memory 10/10 (retrieval, reported
+separately). Forgetting: Shakespeare held-out 1.558 → 1.619 (+0.061).
+Poisoning sanity: 20 conflicting turns flipped the targeted fact
+(crimson NLL 2.43 vs green 1.00 — poisoning works on the fact) but global
+held-out only worsened a further +0.045 and no turn rolled back: the
+per-turn probe guard bounds single-turn damage, cumulative drift is the
+known limitation. Added latency p50 229ms / p95 296ms per learn turn
+(d=192; probe eval dominates).
+
+## BabyLM bigger model + architecture constraints (2026-12-26 increment)
+
+Constraints from Mahdi, binding for future work: **not transformer-based**
+(minGRU/recurrent core + JEPA latent centre, no attention blocks); JEPA
+must earn its place at small data; **Blood-native only, zero Python
+dependency** (data prep is `tools/prepare_babylm.sh`, POSIX shell; model,
+training, evaluation all Blood).
+
+Dataset: `BabyLM-community/BabyLM-2026-Strict-Small` from Hugging Face
+(license **MIT** per dataset card; "Detoxified 10M Strict-Small", cite
+Choshen et al. 2026, arXiv:2602.20092). Downloaded files (52MB total, kept
+out of git via `.gitignore` `data/babylm/`): childes 15.2MB,
+gutenberg 14.0MB, open_subtitles 12.2MB, simple_wiki 8.9MB,
+bnc_spoken 4.1MB, switchboard 0.12MB. Prep (shell): last 2% of each file
+→ `babylm-heldout.txt` (1.09MB, never trained), rest interleaved in 64KB
+blocks → `babylm-mix.txt` (53.3MB).
+
+Bigger model: d=320, L=4, k=128 = **1,028,544 params** (3.0× Phase 1),
+`models/blooduck-babylm.bin` (Phase 1 checkpoint untouched). Byte-level
+retained this increment: a 4k BPE would cut sequence length ~4× and
+likely help language quality per byte, but needs tokenizer + vocab/config
++ checkpoint changes — documented trade-off, next increment candidate.
+Forward 1,490–1,630 byte/s; stream training ~1,093 byte/s.
+
+Data-efficiency ablation (`experiment data-efficiency`, same init/bytes/
+LR, d320): CE-only held-out 2.810 / 3.091 / 2.780 at 196KB / 327KB /
+589KB seen vs CE+JEPA-aux (next-chunk InfoNCE 0.1 + SIGReg 0.01)
+2.973 / 2.943 / 2.883. **JEPA-aux did not help at small data here** —
+worse at every budget; reported honestly, main run therefore CE-only.
+`stream --jepa-aux F --sigreg F` remains available for retest at other
+weights/scales.
+
+Main run: streamed 2,093,056 bytes (32 chunks, 2,048 updates, lr
+0.0015→0.00106, reservoir replay, eval guard, checkpoint every 4 chunks)
+in 1,915s. BabyLM held-out: untrained 5.572 → **1.967 nats/byte**
+(500 windows; Shakespeare model on same eval: 2.625). Only ~4% of the
+mix seen so far. Continue/resume:
+
+```sh
+./blooduck stream --model models/blooduck-babylm.bin --state models/babylm.state \
+  --data data/babylm/babylm-mix.txt --resume --max-bytes 4194304 \
+  --chunk 65536 --lr 0.0012 --eval-data data/babylm/babylm-heldout.txt \
+  --eval-tail-frac 0.5 --checkpoint-every 4
+./blooduck generate --model models/blooduck-babylm.bin --prompt "Hello, how are you?" -n 200 --temp 0.5
+```
+
+Chat quality, honestly: dialogue format and English-like words learned,
+semantics incoherent, invented words remain (verbatim samples in
+RESULTS.md). This is a 2MB-seen byte model, not a chatbot yet.
+
+## bloodtensor runtime (2026-12-26 integration)
+
+Blooduck runs on the vendored bloodtensor runtime
+(`src/runtime_*.blood`, Blood-native, zero Python, no
+transformer/attention): persistent Module + tape autograd, fused exact
+minGRU step op, fused SIGReg, JEPA predictor on tape, decode/decide on
+runtime kernels, BTNS1 checkpoint interchange
+(`./blooduck convert --model in.bin --out out.btns`; BDUK1 remains the
+resumable default). Benchmark gate: batched tape training measured
+~2.5x slower than hand-rolled BPTT here, so batch>=2 train/stream/
+sleep keep the hand path while batch=1 online/conversation learning,
+JEPA-aux stream, decode and decide use the runtime (decode ~35%
+faster). Numbers and gates in RESULTS.md.

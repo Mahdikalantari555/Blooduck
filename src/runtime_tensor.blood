@@ -1,0 +1,932 @@
+/// Vendored from ~/workspace/bloodtensor (2026-12-26), Blood-native, no Python.
+/// Namespace folded into blooduck; colliding symbols prefixed bt_/Bt.
+/// bloodtensor: a minimal tensor runtime with reverse-mode autograd.
+///
+/// Design: an arena "tape". Tensors are ids into Tape.tensors; every op
+/// appends one tensor + one node recording (op, input ids, aux). Backward
+/// walks nodes in reverse, accumulating into Tensor.grad. This is the same
+/// shape as PyTorch's autograd graph, minus: broadcasting beyond row-bias,
+/// views/aliasing (transpose copies), dtype polymorphism (f32 only),
+/// devices (CPU only), and the ~2000-op catalog. What it keeps: no Python
+/// interpreter, no dispatch table, no reference counting — a compiled
+/// binary where an op call is a function call and a tensor is a Vec<f32>.
+namespace blooduck
+
+pub const OP_LEAF: u64 = 0
+pub const OP_MATMUL: u64 = 1
+pub const OP_ADD: u64 = 2
+pub const OP_MUL: u64 = 3
+pub const OP_RELU: u64 = 4
+pub const OP_GELU: u64 = 5
+pub const OP_SILU: u64 = 6
+pub const OP_SOFTMAX: u64 = 7
+pub const OP_RMSNORM: u64 = 8
+pub const OP_LAYERNORM: u64 = 9
+pub const OP_EMBEDDING: u64 = 10
+pub const OP_CROSS_ENTROPY: u64 = 11
+pub const OP_SUM: u64 = 12
+pub const OP_SCALE: u64 = 13
+pub const OP_ADD_BIAS: u64 = 14
+pub const OP_TRANSPOSE: u64 = 15
+pub const OP_MATVEC: u64 = 16
+pub const OP_SIGMOID: u64 = 17
+pub const OP_MINGRU: u64 = 18
+pub const OP_RMSNORM_MATVEC: u64 = 19
+pub const OP_TANH: u64 = 20
+pub const OP_BD_MINGRU: u64 = 21
+
+pub struct Tensor {
+    pub data: Vec<f32>
+    pub shape: Vec<u64>
+    pub strides: Vec<u64>
+    pub grad: Vec<f32>
+    pub requires_grad: bool
+}
+
+pub struct Node {
+    pub op: u64
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+    pub aux: Vec<u64>
+    pub auxf: f32
+}
+
+pub struct PoolEntry {
+    pub n: u64
+    pub buf: Vec<f32>
+}
+
+pub struct Tape {
+    pub tensors: Vec<Tensor>
+    pub nodes: Vec<Node>
+    /// Free-buffer pool, one buffer per size. Tape.reset() recycles the
+    /// data/grad buffers of truncated tensors here; Tape.alloc() reuses
+    /// them, so a persistent Module step allocates ~nothing after warmup.
+    /// A small Vec with linear scan, not a Map: distinct sizes are few
+    /// and Map hashing measured ~100ns/op, doubling tiny-graph dispatch.
+    pub pool: Vec<PoolEntry>
+}
+
+pub fn strides_of(shape: [u64]) -> Vec<u64> {
+    let s: Vec<u64> = []
+    let acc = 1u64
+    let i = shape.len()
+    while i > 0 {
+        i -= 1
+        s.push(acc)
+        acc *= shape[i]
+    }
+    s.reverse()
+    s
+}
+
+pub fn numel(shape: [u64]) -> u64 {
+    let n = 1u64
+    for i in 0u64..shape.len() { n *= shape[i] }
+    n
+}
+
+pub fn Tape.new() -> Tape {
+    Tape { tensors: [], nodes: [], pool: [] }
+}
+
+/// Zeroed buffer of length n, reusing a pooled buffer when one of exactly
+/// this size is free. This is the arena: after the first step of a
+/// persistent Module, op outputs and grad buffers come from here.
+pub fn Tape.alloc(mut t: Tape, n: u64) -> Vec<f32> {
+    let i = t.pool.len()
+    while i > 0 {
+        i -= 1
+        if t.pool[i].n == n {
+            let entry = t.pool.swap_remove(i) ?? PoolEntry { n: 0, buf: [] }
+            let buf = entry.buf
+            for j in 0u64..n { buf[j] = 0.0f32 }
+            return buf
+        }
+    }
+    bt_zeros(n)
+}
+
+/// Pooled buffer WITHOUT zeroing; caller must overwrite every element.
+/// For fused-kernel intermediates that are fully written before read.
+pub fn Tape.alloc_raw(mut t: Tape, n: u64) -> Vec<f32> {
+    let i = t.pool.len()
+    while i > 0 {
+        i -= 1
+        if t.pool[i].n == n {
+            let entry = t.pool.swap_remove(i) ?? PoolEntry { n: 0, buf: [] }
+            return entry.buf
+        }
+    }
+    bt_zeros(n)
+}
+
+/// Return a buffer to the pool. Integration fix (2026-12-26): the pool
+/// originally held ONE buffer per size, which is fine for tiny graphs
+/// but catastrophic for recurrent unrolls (thousands of same-size
+/// activations per step: all but one were dropped and reallocated).
+/// Now up to 512 buffers per size / 16384 total are retained.
+pub fn Tape.recycle(mut t: Tape, move buf: Vec<f32>) {
+    if buf.len() == 0 { return }
+    if t.pool.len() >= 16384 { return }
+    t.pool.push(PoolEntry { n: buf.len(), buf: buf })
+}
+
+pub fn Tape.mark(t: Tape) -> u64 {
+    t.tensors.len()
+}
+
+/// Truncate the tape back to `mark` tensors, recycling their data/grad
+/// buffers into the pool. Tensors below the mark (persistent parameters
+/// and state buffers) are untouched: their data, grads and ids survive.
+/// This is what makes per-step param cloning unnecessary.
+pub fn Tape.reset(mut t: Tape, mark: u64) {
+    while t.tensors.len() > mark {
+        let last = t.tensors.pop() ?? Tensor { data: [], shape: [], strides: [], grad: [], requires_grad: false }
+        t.recycle(last.data)
+        t.recycle(last.grad)
+        let _node = t.nodes.pop() ?? Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 }
+    }
+}
+
+/// Overwrite a persistent tensor's data in place (input/state buffers).
+pub fn Tape.set_data(mut t: Tape, id: u64, data: [f32]) {
+    for i in 0u64..data.len() { t.tensors[id].data[i] = data[i] }
+}
+
+priv fn Tape.push(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>, requires_grad: bool, move node: Node) -> u64 {
+    let n = numel(shape)
+    let st = strides_of(shape)
+    let grad = t.alloc(n)
+    t.tensors.push(Tensor { data: data, shape: shape, strides: st, grad: grad, requires_grad: requires_grad })
+    t.nodes.push(node)
+    t.tensors.len() - 1
+}
+
+/// Leaf tensor (parameter or input). data is moved in.
+pub fn Tape.tensor(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>, requires_grad: bool) -> u64 {
+    t.push(data, shape, requires_grad, Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 })
+}
+
+pub fn Tape.zeros(mut t: Tape, move shape: Vec<u64>, requires_grad: bool) -> u64 {
+    let n = numel(shape)
+    t.tensor(bt_zeros(n), shape, requires_grad)
+}
+
+/// Random normal leaf, scaled — parameter init.
+pub fn Tape.randn(mut t: Tape, move shape: Vec<u64>, scale: f32, seed: u64) -> u64 {
+    let rng = std.rand.seeded(seed)
+    let n = numel(shape)
+    let d = t.alloc(n)
+    for i in 0u64..n { d[i] = rng.normal_f32() * scale }
+    t.tensor(d, shape, true)
+}
+
+priv fn Tape.derive(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>, op: u64, a: u64, b: u64, move aux: Vec<u64>, auxf: f32) -> u64 {
+    let rg = t.tensors[a].requires_grad || t.tensors[b].requires_grad
+    t.push(data, shape, rg, Node { op: op, a: a, b: b, c: 0, d: 0, aux: aux, auxf: auxf })
+}
+
+priv fn Tape.derive4(mut t: Tape, move data: Vec<f32>, move shape: Vec<u64>, op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let rg = t.tensors[a].requires_grad || t.tensors[b].requires_grad || t.tensors[c].requires_grad || t.tensors[d].requires_grad
+    t.push(data, shape, rg, Node { op: op, a: a, b: b, c: c, d: d, aux: [], auxf: 0.0f32 })
+}
+
+/// C[m,n] = A[m,k] @ B[k,n]
+pub fn Tape.matmul(mut t: Tape, a: u64, b: u64) -> u64 {
+    let m = t.tensors[a].shape[0]
+    let k = t.tensors[a].shape[1]
+    let n = t.tensors[b].shape[1]
+    let c = t.alloc_raw(m * n)
+    matmul_ikj_assign(t.tensors[a].data, t.tensors[b].data, m, k, n, mut c)
+    t.derive(c, [m, n], OP_MATMUL, a, b, [], 0.0f32)
+}
+
+/// y[rows] = W[rows,cols] @ x[cols]
+pub fn Tape.matvec(mut t: Tape, w: u64, x: u64) -> u64 {
+    let rows = t.tensors[w].shape[0]
+    let cols = t.tensors[w].shape[1]
+    let y = t.alloc_raw(rows)
+    for i in 0u64..rows { y[i] = 0.0f32 }
+    matvec_acc4(t.tensors[w].data, rows, cols, t.tensors[x].data, mut y)
+    t.derive(y, [rows], OP_MATVEC, w, x, [], 0.0f32)
+}
+
+pub fn Tape.add(mut t: Tape, a: u64, b: u64) -> u64 {
+    let n = t.tensors[a].data.len()
+    let out = t.alloc_raw(n)
+    for i in 0u64..n { out[i] = t.tensors[a].data[i] + t.tensors[b].data[i] }
+    let shape = t.tensors[a].shape.clone()
+    t.derive(out, shape, OP_ADD, a, b, [], 0.0f32)
+}
+
+pub fn Tape.mul(mut t: Tape, a: u64, b: u64) -> u64 {
+    let n = t.tensors[a].data.len()
+    let out = t.alloc_raw(n)
+    for i in 0u64..n { out[i] = t.tensors[a].data[i] * t.tensors[b].data[i] }
+    let shape = t.tensors[a].shape.clone()
+    t.derive(out, shape, OP_MUL, a, b, [], 0.0f32)
+}
+
+/// x[rows,d] + bias[d] broadcast over rows.
+pub fn Tape.add_bias(mut t: Tape, a: u64, bias: u64) -> u64 {
+    let rows = t.tensors[a].shape[0]
+    let d = t.tensors[a].shape[1]
+    let out = t.alloc_raw(rows * d)
+    for r in 0u64..rows {
+        for j in 0u64..d { out[r * d + j] = t.tensors[a].data[r * d + j] + t.tensors[bias].data[j] }
+    }
+    t.derive(out, [rows, d], OP_ADD_BIAS, a, bias, [], 0.0f32)
+}
+
+priv fn bt_sigmoid(x: f32) -> f32 {
+    if x >= 0.0f32 {
+        1.0f32 / (1.0f32 + std.f32.exp(-x))
+    } else {
+        let e = std.f32.exp(x)
+        e / (1.0f32 + e)
+    }
+}
+
+priv fn Tape.unary(mut t: Tape, a: u64, op: u64) -> u64 {
+    let n = t.tensors[a].data.len()
+    let out = t.alloc_raw(n)
+    for i in 0u64..n {
+        let x = t.tensors[a].data[i]
+        out[i] = if op == OP_RELU {
+            if x > 0.0f32 { x } else { 0.0f32 }
+        } else if op == OP_SILU {
+            x * bt_sigmoid(x)
+        } else if op == OP_TANH {
+            std.f32.tanh(x)
+        } else {
+            // GELU tanh approximation
+            0.5f32 * x * (1.0f32 + std.f32.tanh(0.79788456f32 * (x + 0.044715f32 * x * x * x)))
+        }
+    }
+    let shape = t.tensors[a].shape.clone()
+    t.derive(out, shape, op, a, a, [], 0.0f32)
+}
+
+pub fn Tape.relu(mut t: Tape, a: u64) -> u64 { t.unary(a, OP_RELU) }
+pub fn Tape.gelu(mut t: Tape, a: u64) -> u64 { t.unary(a, OP_GELU) }
+pub fn Tape.silu(mut t: Tape, a: u64) -> u64 { t.unary(a, OP_SILU) }
+pub fn Tape.tanh(mut t: Tape, a: u64) -> u64 { t.unary(a, OP_TANH) }
+
+pub fn Tape.scale(mut t: Tape, a: u64, s: f32) -> u64 {
+    let n = t.tensors[a].data.len()
+    let out = t.alloc_raw(n)
+    for i in 0u64..n { out[i] = t.tensors[a].data[i] * s }
+    let shape = t.tensors[a].shape.clone()
+    t.derive(out, shape, OP_SCALE, a, a, [], s)
+}
+
+pub fn Tape.sum(mut t: Tape, a: u64) -> u64 {
+    let acc = 0.0f32
+    for i in 0u64..t.tensors[a].data.len() { acc += t.tensors[a].data[i] }
+    t.derive([acc], [1u64], OP_SUM, a, a, [], 0.0f32)
+}
+
+/// Row-wise softmax over [rows, d].
+pub fn Tape.softmax(mut t: Tape, a: u64) -> u64 {
+    let rows = t.tensors[a].shape[0]
+    let d = t.tensors[a].shape[1]
+    let out = t.alloc_raw(rows * d)
+    for r in 0u64..rows {
+        let mx = t.tensors[a].data[r * d]
+        for j in 1u64..d { if t.tensors[a].data[r * d + j] > mx { mx = t.tensors[a].data[r * d + j] } }
+        let s = 0.0f32
+        for j in 0u64..d {
+            let e = std.f32.exp(t.tensors[a].data[r * d + j] - mx)
+            out[r * d + j] = e
+            s += e
+        }
+        for j in 0u64..d { out[r * d + j] /= s }
+    }
+    t.derive(out, [rows, d], OP_SOFTMAX, a, a, [], 0.0f32)
+}
+
+/// Row-wise RMSNorm: y = gain * x / sqrt(mean(x^2)+eps). gain is [d].
+pub fn Tape.rmsnorm(mut t: Tape, a: u64, gain: u64) -> u64 {
+    let rows = t.tensors[a].shape[0]
+    let d = t.tensors[a].shape[1]
+    let out = t.alloc_raw(rows * d)
+    for r in 0u64..rows {
+        let ss = 0.0f32
+        for j in 0u64..d {
+            let v = t.tensors[a].data[r * d + j]
+            ss += v * v
+        }
+        let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+        for j in 0u64..d { out[r * d + j] = t.tensors[gain].data[j] * t.tensors[a].data[r * d + j] * inv }
+    }
+    t.derive(out, [rows, d], OP_RMSNORM, a, gain, [], 0.0f32)
+}
+
+/// Row-wise LayerNorm with gain [d] (no bias term; use add_bias after).
+pub fn Tape.layernorm(mut t: Tape, a: u64, gain: u64) -> u64 {
+    let rows = t.tensors[a].shape[0]
+    let d = t.tensors[a].shape[1]
+    let out = t.alloc_raw(rows * d)
+    for r in 0u64..rows {
+        let mean = 0.0f32
+        for j in 0u64..d { mean += t.tensors[a].data[r * d + j] }
+        mean /= d.to_f32()
+        let var_ = 0.0f32
+        for j in 0u64..d {
+            let v = t.tensors[a].data[r * d + j] - mean
+            var_ += v * v
+        }
+        var_ /= d.to_f32()
+        let inv = 1.0f32 / std.f32.sqrt(var_ + 1.0e-5f32)
+        for j in 0u64..d { out[r * d + j] = t.tensors[gain].data[j] * (t.tensors[a].data[r * d + j] - mean) * inv }
+    }
+    t.derive(out, [rows, d], OP_LAYERNORM, a, gain, [], 0.0f32)
+}
+
+/// Gather rows of weight[vocab, d] at indices -> [len(indices), d].
+pub fn Tape.embedding(mut t: Tape, w: u64, move indices: Vec<u64>) -> u64 {
+    let d = t.tensors[w].shape[1]
+    let n = indices.len()
+    let out = t.alloc_raw(n * d)
+    for r in 0u64..n {
+        let src = indices[r] * d
+        for j in 0u64..d { out[r * d + j] = t.tensors[w].data[src + j] }
+    }
+    t.derive(out, [n, d], OP_EMBEDDING, w, w, indices, 0.0f32)
+}
+
+/// Mean cross-entropy of logits[rows, classes] against targets[rows].
+pub fn Tape.cross_entropy(mut t: Tape, logits: u64, move targets: Vec<u64>) -> u64 {
+    let rows = t.tensors[logits].shape[0]
+    let c = t.tensors[logits].shape[1]
+    let loss = 0.0f32
+    for r in 0u64..rows {
+        let mx = t.tensors[logits].data[r * c]
+        for j in 1u64..c { if t.tensors[logits].data[r * c + j] > mx { mx = t.tensors[logits].data[r * c + j] } }
+        let s = 0.0f32
+        for j in 0u64..c { s += std.f32.exp(t.tensors[logits].data[r * c + j] - mx) }
+        loss += mx + std.f32.ln(s) - t.tensors[logits].data[r * c + targets[r]]
+    }
+    loss /= rows.to_f32()
+    t.derive([loss], [1u64], OP_CROSS_ENTROPY, logits, logits, targets, 0.0f32)
+}
+
+/// 2D transpose (copies; no view aliasing in this runtime).
+pub fn Tape.transpose(mut t: Tape, a: u64) -> u64 {
+    let rows = t.tensors[a].shape[0]
+    let cols = t.tensors[a].shape[1]
+    let out = t.alloc_raw(rows * cols)
+    for i in 0u64..rows {
+        for j in 0u64..cols { out[j * rows + i] = t.tensors[a].data[i * cols + j] }
+    }
+    t.derive(out, [cols, rows], OP_TRANSPOSE, a, a, [], 0.0f32)
+}
+
+pub fn Tape.sigmoid(mut t: Tape, a: u64) -> u64 {
+    let n = t.tensors[a].data.len()
+    let out = t.alloc_raw(n)
+    for i in 0u64..n { out[i] = bt_sigmoid(t.tensors[a].data[i]) }
+    let shape = t.tensors[a].shape.clone()
+    t.derive(out, shape, OP_SIGMOID, a, a, [], 0.0f32)
+}
+
+/// Fused minGRU step (the Blooduck recurrent core, NOT a transformer):
+///   z = bt_sigmoid(x @ Wz)          x: [batch, din], Wz/Wh: [din, d]
+///   h' = h + z * (x @ Wh - h)    h: [batch, d]  ->  [batch, d]
+/// One tape node instead of ~8. The two projections are cached as saved
+/// tensors (ids in node.aux) so backward does not recompute them;
+/// Tape.reset recycles their buffers with the rest of the graph.
+pub fn Tape.mingru(mut t: Tape, x: u64, h: u64, wz: u64, wh: u64) -> u64 {
+    let batch = t.tensors[x].shape[0]
+    let din = t.tensors[x].shape[1]
+    let d = t.tensors[h].shape[1]
+    let zg = t.alloc(batch * d)
+    matmul_ikj_into(t.tensors[x].data, t.tensors[wz].data, batch, din, d, mut zg)
+    let hg = t.alloc(batch * d)
+    matmul_ikj_into(t.tensors[x].data, t.tensors[wh].data, batch, din, d, mut hg)
+    let out = t.alloc_raw(batch * d)
+    for i in 0u64..batch * d {
+        let z = bt_sigmoid(zg[i])
+        zg[i] = z
+        out[i] = t.tensors[h].data[i] + z * (hg[i] - t.tensors[h].data[i])
+    }
+    let zg_id = t.push(zg, [batch, d], false, Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 })
+    let hg_id = t.push(hg, [batch, d], false, Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 })
+    let rg = t.tensors[x].requires_grad || t.tensors[h].requires_grad || t.tensors[wz].requires_grad || t.tensors[wh].requires_grad
+    t.push(out, [batch, d], rg, Node { op: OP_MINGRU, a: x, b: h, c: wz, d: wh, aux: [zg_id, hg_id], auxf: 0.0f32 })
+}
+
+
+/// Fused Blooduck minGRU layer step (exact Blooduck math, one tape node):
+///   un = rmsnorm(u, gain); z = sigmoid(un @ WzT + bz)
+///   cand = tanh(un @ WcT + bc); h' = (1-z)*h + z*cand
+/// u/h: [batch,d]; WzT/WcT: [d,d] (transposed layout for x @ W);
+/// bz/bc/gain: [d]. Saved tensors: un, z, cand (ids in node.aux after
+/// the five parameter ids). This is the recurrent/JEPA core — no
+/// attention, no transformer block.
+pub fn Tape.bd_mingru(mut t: Tape, u: u64, h: u64, wz: u64, bz: u64, wc: u64, bc: u64, gain: u64) -> u64 {
+    let batch = t.tensors[u].shape[0]
+    let d = t.tensors[u].shape[1]
+    let un = t.alloc_raw(batch * d)
+    for r in 0u64..batch {
+        let ss = 0.0f32
+        for j in 0u64..d { ss += t.tensors[u].data[r * d + j] * t.tensors[u].data[r * d + j] }
+        let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+        for j in 0u64..d {
+            un[r * d + j] = t.tensors[gain].data[j] * t.tensors[u].data[r * d + j] * inv
+        }
+    }
+    let az = t.alloc_raw(batch * d)
+    matmul_ikj_assign(un, t.tensors[wz].data, batch, d, d, mut az)
+    let ac = t.alloc_raw(batch * d)
+    matmul_ikj_assign(un, t.tensors[wc].data, batch, d, d, mut ac)
+    let z = t.alloc_raw(batch * d)
+    let cand = t.alloc_raw(batch * d)
+    let out = t.alloc_raw(batch * d)
+    for r in 0u64..batch {
+        for j in 0u64..d {
+            let zz = bt_sigmoid(az[r * d + j] + t.tensors[bz].data[j])
+            let cc = std.f32.tanh(ac[r * d + j] + t.tensors[bc].data[j])
+            z[r * d + j] = zz
+            cand[r * d + j] = cc
+            out[r * d + j] = (1.0f32 - zz) * t.tensors[h].data[r * d + j] + zz * cc
+        }
+    }
+    t.recycle(move az)
+    t.recycle(move ac)
+    let leaf = Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 }
+    let un_id = t.push(un, [batch, d], false, leaf)
+    let leaf2 = Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 }
+    let z_id = t.push(z, [batch, d], false, leaf2)
+    let leaf3 = Node { op: OP_LEAF, a: 0, b: 0, c: 0, d: 0, aux: [], auxf: 0.0f32 }
+    let cand_id = t.push(cand, [batch, d], false, leaf3)
+    let rg = t.tensors[u].requires_grad || t.tensors[h].requires_grad || t.tensors[wz].requires_grad
+    t.push(out, [batch, d], rg, Node { op: OP_BD_MINGRU, a: u, b: h, c: wz, d: wc, aux: [bz, bc, gain, un_id, z_id, cand_id], auxf: 0.0f32 })
+}
+
+/// Fused RMSNorm + matvec (agent/decode step):
+///   y[rows] = W[rows,d] @ (gain * x / sqrt(mean(x^2)+eps)), x/gain: [d]
+/// One tape node instead of rmsnorm+matvec; no normed intermediate tensor.
+pub fn Tape.rmsnorm_matvec(mut t: Tape, w: u64, x: u64, gain: u64) -> u64 {
+    let rows = t.tensors[w].shape[0]
+    let d = t.tensors[w].shape[1]
+    let ss = 0.0f32
+    for j in 0u64..d { ss += t.tensors[x].data[j] * t.tensors[x].data[j] }
+    let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+    let normed = t.alloc(d)
+    for j in 0u64..d { normed[j] = t.tensors[gain].data[j] * t.tensors[x].data[j] * inv }
+    let y = t.alloc_raw(rows)
+    for i in 0u64..rows { y[i] = 0.0f32 }
+    matvec_acc4(t.tensors[w].data, rows, d, normed, mut y)
+    t.recycle(normed)
+    t.derive4(y, [rows], OP_RMSNORM_MATVEC, w, x, gain, gain)
+}
+
+pub fn Tape.zero_grad(mut t: Tape, ids: [u64]) {
+    for ii in 0u64..ids.len() {
+        let id = ids[ii]
+        for i in 0u64..t.tensors[id].grad.len() { t.tensors[id].grad[i] = 0.0f32 }
+    }
+}
+
+/// Inject an external gradient into a tensor before backward (JEPA/SIGReg
+/// auxiliary losses computed by fused kernels outside the tape).
+pub fn Tape.add_grad(mut t: Tape, id: u64, grad: [f32]) {
+    let n = if grad.len() < t.tensors[id].grad.len() { grad.len() } else { t.tensors[id].grad.len() }
+    for i in 0u64..n { t.tensors[id].grad[i] += grad[i] }
+}
+
+/// Reverse-mode backward from a scalar loss tensor id. Grads accumulate
+/// into every tensor on the path (leaves included).
+pub fn Tape.backward(mut t: Tape, loss: u64) {
+    t.tensors[loss].grad[0] += 1.0f32
+    let idx = loss + 1
+    while idx > 0 {
+        idx -= 1
+        let op = t.nodes[idx].op
+        if op == OP_LEAF { continue }
+        let a = t.nodes[idx].a
+        let b = t.nodes[idx].b
+        let g = t.tensors[idx].grad.clone()
+        if op == OP_MATMUL {
+            let m = t.tensors[a].shape[0]
+            let k = t.tensors[a].shape[1]
+            let n = t.tensors[b].shape[1]
+            // dA = G @ B^T ; dB = A^T @ G, both via transpose + ikj so the
+            // inner loop stays unit-stride (naive triple loops measured
+            // ~8x slower; see README).
+            // Integration optimization (2026-12-26): transpose-free
+            // assign kernels + pooled buffers instead of materializing
+            // B^T/A^T with fresh allocations per node.
+            if t.tensors[a].requires_grad {
+                let da = t.alloc_raw(m * k)
+                matmul_abt_assign(g, t.tensors[b].data, m, n, k, mut da)
+                for i in 0u64..m * k { t.tensors[a].grad[i] += da[i] }
+                t.recycle(move da)
+            }
+            if t.tensors[b].requires_grad {
+                let db = t.alloc_raw(k * n)
+                matmul_atb_assign(t.tensors[a].data, g, m, k, n, mut db)
+                for i in 0u64..k * n { t.tensors[b].grad[i] += db[i] }
+                t.recycle(move db)
+            }
+        } else if op == OP_MATVEC {
+            let rows = t.tensors[a].shape[0]
+            let cols = t.tensors[a].shape[1]
+            if t.tensors[a].requires_grad {
+                for o in 0u64..rows {
+                    for i in 0u64..cols { t.tensors[a].grad[o * cols + i] += g[o] * t.tensors[b].data[i] }
+                }
+            }
+            if t.tensors[b].requires_grad {
+                for i in 0u64..cols {
+                    let acc = 0.0f32
+                    for o in 0u64..rows { acc += t.tensors[a].data[o * cols + i] * g[o] }
+                    t.tensors[b].grad[i] += acc
+                }
+            }
+        } else if op == OP_ADD {
+            for i in 0u64..g.len() {
+                if t.tensors[a].requires_grad { t.tensors[a].grad[i] += g[i] }
+                if t.tensors[b].requires_grad { t.tensors[b].grad[i] += g[i] }
+            }
+        } else if op == OP_MUL {
+            for i in 0u64..g.len() {
+                if t.tensors[a].requires_grad { t.tensors[a].grad[i] += g[i] * t.tensors[b].data[i] }
+                if t.tensors[b].requires_grad { t.tensors[b].grad[i] += g[i] * t.tensors[a].data[i] }
+            }
+        } else if op == OP_ADD_BIAS {
+            let rows = t.tensors[a].shape[0]
+            let d = t.tensors[a].shape[1]
+            for r in 0u64..rows {
+                for j in 0u64..d {
+                    if t.tensors[a].requires_grad { t.tensors[a].grad[r * d + j] += g[r * d + j] }
+                    if t.tensors[b].requires_grad { t.tensors[b].grad[j] += g[r * d + j] }
+                }
+            }
+        } else if op == OP_RELU || op == OP_GELU || op == OP_SILU || op == OP_TANH {
+            if t.tensors[a].requires_grad {
+                for i in 0u64..g.len() {
+                    let x = t.tensors[a].data[i]
+                    let d = if op == OP_RELU {
+                        if x > 0.0f32 { 1.0f32 } else { 0.0f32 }
+                    } else if op == OP_SILU {
+                        let s = bt_sigmoid(x)
+                        s + x * s * (1.0f32 - s)
+                    } else if op == OP_TANH {
+                        let th = std.f32.tanh(x)
+                        1.0f32 - th * th
+                    } else {
+                        let u = 0.79788456f32 * (x + 0.044715f32 * x * x * x)
+                        let th = std.f32.tanh(u)
+                        0.5f32 * (1.0f32 + th) + 0.5f32 * x * (1.0f32 - th * th) * 0.79788456f32 * (1.0f32 + 3.0f32 * 0.044715f32 * x * x)
+                    }
+                    t.tensors[a].grad[i] += g[i] * d
+                }
+            }
+        } else if op == OP_SCALE {
+            if t.tensors[a].requires_grad {
+                let s = t.nodes[idx].auxf
+                for i in 0u64..g.len() { t.tensors[a].grad[i] += g[i] * s }
+            }
+        } else if op == OP_SUM {
+            if t.tensors[a].requires_grad {
+                for i in 0u64..t.tensors[a].grad.len() { t.tensors[a].grad[i] += g[0] }
+            }
+        } else if op == OP_SOFTMAX {
+            if t.tensors[a].requires_grad {
+                let rows = t.tensors[a].shape[0]
+                let d = t.tensors[a].shape[1]
+                for r in 0u64..rows {
+                    let dot = 0.0f32
+                    for j in 0u64..d { dot += g[r * d + j] * t.tensors[idx].data[r * d + j] }
+                    for j in 0u64..d {
+                        let y = t.tensors[idx].data[r * d + j]
+                        t.tensors[a].grad[r * d + j] += y * (g[r * d + j] - dot)
+                    }
+                }
+            }
+        } else if op == OP_RMSNORM {
+            let rows = t.tensors[a].shape[0]
+            let d = t.tensors[a].shape[1]
+            for r in 0u64..rows {
+                let ss = 0.0f32
+                for j in 0u64..d {
+            let v = t.tensors[a].data[r * d + j]
+            ss += v * v
+        }
+                let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+                let dot = 0.0f32
+                for j in 0u64..d {
+                    let v = t.tensors[a].data[r * d + j] * inv
+                    if t.tensors[b].requires_grad { t.tensors[b].grad[j] += g[r * d + j] * v }
+                    dot += g[r * d + j] * t.tensors[b].data[j] * v
+                }
+                if t.tensors[a].requires_grad {
+                    let coef = dot / d.to_f32()
+                    for j in 0u64..d {
+                        let v = t.tensors[a].data[r * d + j] * inv
+                        t.tensors[a].grad[r * d + j] += inv * (g[r * d + j] * t.tensors[b].data[j] - v * coef)
+                    }
+                }
+            }
+        } else if op == OP_LAYERNORM {
+            let rows = t.tensors[a].shape[0]
+            let d = t.tensors[a].shape[1]
+            let df = d.to_f32()
+            for r in 0u64..rows {
+                let mean = 0.0f32
+                for j in 0u64..d { mean += t.tensors[a].data[r * d + j] }
+                mean /= df
+                let var_ = 0.0f32
+                for j in 0u64..d {
+            let v = t.tensors[a].data[r * d + j] - mean
+            var_ += v * v
+        }
+                var_ /= df
+                let inv = 1.0f32 / std.f32.sqrt(var_ + 1.0e-5f32)
+                let s1 = 0.0f32
+                let s2 = 0.0f32
+                for j in 0u64..d {
+                    let xhat = (t.tensors[a].data[r * d + j] - mean) * inv
+                    if t.tensors[b].requires_grad { t.tensors[b].grad[j] += g[r * d + j] * xhat }
+                    let dxhat = g[r * d + j] * t.tensors[b].data[j]
+                    s1 += dxhat
+                    s2 += dxhat * xhat
+                }
+                if t.tensors[a].requires_grad {
+                    for j in 0u64..d {
+                        let xhat = (t.tensors[a].data[r * d + j] - mean) * inv
+                        let dxhat = g[r * d + j] * t.tensors[b].data[j]
+                        t.tensors[a].grad[r * d + j] += inv / df * (df * dxhat - s1 - xhat * s2)
+                    }
+                }
+            }
+        } else if op == OP_EMBEDDING {
+            if t.tensors[a].requires_grad {
+                let d = t.tensors[a].shape[1]
+                let indices = t.nodes[idx].aux.clone()
+                for r in 0u64..indices.len() {
+                    let dst = indices[r] * d
+                    for j in 0u64..d { t.tensors[a].grad[dst + j] += g[r * d + j] }
+                }
+            }
+        } else if op == OP_CROSS_ENTROPY {
+            if t.tensors[a].requires_grad {
+                let rows = t.tensors[a].shape[0]
+                let c = t.tensors[a].shape[1]
+                let targets = t.nodes[idx].aux.clone()
+                for r in 0u64..rows {
+                    let mx = t.tensors[a].data[r * c]
+                    for j in 1u64..c { if t.tensors[a].data[r * c + j] > mx { mx = t.tensors[a].data[r * c + j] } }
+                    let s = 0.0f32
+                    for j in 0u64..c { s += std.f32.exp(t.tensors[a].data[r * c + j] - mx) }
+                    for j in 0u64..c {
+                        let p = std.f32.exp(t.tensors[a].data[r * c + j] - mx) / s
+                        let target = if j == targets[r] { 1.0f32 } else { 0.0f32 }
+                        t.tensors[a].grad[r * c + j] += g[0] * (p - target) / rows.to_f32()
+                    }
+                }
+            }
+        } else if op == OP_TRANSPOSE {
+            if t.tensors[a].requires_grad {
+                let rows = t.tensors[a].shape[0]
+                let cols = t.tensors[a].shape[1]
+                for i in 0u64..rows {
+                    for j in 0u64..cols { t.tensors[a].grad[i * cols + j] += g[j * rows + i] }
+                }
+            }
+        } else if op == OP_SIGMOID {
+            if t.tensors[a].requires_grad {
+                for i in 0u64..g.len() {
+                    let y = t.tensors[idx].data[i]
+                    t.tensors[a].grad[i] += g[i] * y * (1.0f32 - y)
+                }
+            }
+        } else if op == OP_MINGRU {
+            // a=x[batch,din] b=h[batch,d] c=Wz[din,d] d=Wh[din,d]
+            let c = t.nodes[idx].c
+            let dd = t.nodes[idx].d
+            let batch = t.tensors[a].shape[0]
+            let din = t.tensors[a].shape[1]
+            let d = t.tensors[b].shape[1]
+            let zg_id = t.nodes[idx].aux[0]
+            let hg_id = t.nodes[idx].aux[1]
+            let dzg = t.alloc_raw(batch * d)
+            let dhg = t.alloc_raw(batch * d)
+            // zg saved tensor holds z=bt_sigmoid(pre-activation), not the
+            // pre-activation, so backward needs no exp at all.
+            let zbuf = t.tensors[zg_id].data.clone()
+            let hgbuf = t.tensors[hg_id].data.clone()
+            let hbuf = t.tensors[b].data.clone()
+            for i in 0u64..batch * d {
+                let z = zbuf[i]
+                if t.tensors[b].requires_grad { t.tensors[b].grad[i] += g[i] * (1.0f32 - z) }
+                dzg[i] = g[i] * (hgbuf[i] - hbuf[i]) * z * (1.0f32 - z)
+                dhg[i] = g[i] * z
+            }
+            if batch == 1 {
+                // Online single-sample path: outer products + matvecs,
+                // no transposes or matmul dispatch.
+                if t.tensors[c].requires_grad {
+                    for i in 0u64..din {
+                        for j in 0u64..d { t.tensors[c].grad[i * d + j] += t.tensors[a].data[i] * dzg[j] }
+                    }
+                }
+                if t.tensors[dd].requires_grad {
+                    for i in 0u64..din {
+                        for j in 0u64..d { t.tensors[dd].grad[i * d + j] += t.tensors[a].data[i] * dhg[j] }
+                    }
+                }
+                if t.tensors[a].requires_grad {
+                    let dx = t.alloc(din)
+                    matvec_acc4(t.tensors[c].data, din, d, dzg, mut dx)
+                    matvec_acc4(t.tensors[dd].data, din, d, dhg, mut dx)
+                    for i in 0u64..din { t.tensors[a].grad[i] += dx[i] }
+                    t.recycle(dx)
+                }
+                t.recycle(dzg)
+                t.recycle(dhg)
+                continue
+            }
+            if t.tensors[c].requires_grad || t.tensors[dd].requires_grad {
+                let xt = t.alloc_raw(din * batch)
+                transpose_into(t.tensors[a].data, batch, din, mut xt)
+                if t.tensors[c].requires_grad {
+                    let dw = t.alloc_raw(din * d)
+                    matmul_ikj_assign(xt, dzg, din, batch, d, mut dw)
+                    for i in 0u64..din * d { t.tensors[c].grad[i] += dw[i] }
+                    t.recycle(dw)
+                }
+                if t.tensors[dd].requires_grad {
+                    let dw = t.alloc_raw(din * d)
+                    matmul_ikj_assign(xt, dhg, din, batch, d, mut dw)
+                    for i in 0u64..din * d { t.tensors[dd].grad[i] += dw[i] }
+                    t.recycle(dw)
+                }
+                t.recycle(xt)
+            }
+            if t.tensors[a].requires_grad {
+                let dx = t.alloc_raw(batch * din)
+                matmul_abt_assign(dzg, t.tensors[c].data, batch, d, din, mut dx)
+                let dx2 = t.alloc_raw(batch * din)
+                matmul_abt_assign(dhg, t.tensors[dd].data, batch, d, din, mut dx2)
+                for i in 0u64..batch * din { t.tensors[a].grad[i] += dx[i] + dx2[i] }
+                t.recycle(dx)
+                t.recycle(dx2)
+            }
+            t.recycle(dzg)
+            t.recycle(dhg)
+
+        } else if op == OP_BD_MINGRU {
+            // a=u b=h c=WzT d=WcT aux=[bz,bc,gain,un,z,cand]
+            let c = t.nodes[idx].c
+            let dd = t.nodes[idx].d
+            let bz = t.nodes[idx].aux[0]
+            let bc = t.nodes[idx].aux[1]
+            let gain = t.nodes[idx].aux[2]
+            let un = t.tensors[t.nodes[idx].aux[3]].data.clone()
+            let zbuf = t.tensors[t.nodes[idx].aux[4]].data.clone()
+            let cand = t.tensors[t.nodes[idx].aux[5]].data.clone()
+            let batch = t.tensors[a].shape[0]
+            let d = t.tensors[a].shape[1]
+            let daz = t.alloc_raw(batch * d)
+            let dac = t.alloc_raw(batch * d)
+            for i in 0u64..batch * d {
+                let zz = zbuf[i]
+                let cc = cand[i]
+                if t.tensors[b].requires_grad { t.tensors[b].grad[i] += g[i] * (1.0f32 - zz) }
+                daz[i] = g[i] * (cc - t.tensors[b].data[i]) * zz * (1.0f32 - zz)
+                dac[i] = g[i] * zz * (1.0f32 - cc * cc)
+            }
+            if t.tensors[c].requires_grad {
+                let dw = t.alloc_raw(d * d)
+                matmul_atb_assign(un, daz, batch, d, d, mut dw)
+                for i in 0u64..d * d { t.tensors[c].grad[i] += dw[i] }
+                t.recycle(move dw)
+            }
+            if t.tensors[dd].requires_grad {
+                let dw = t.alloc_raw(d * d)
+                matmul_atb_assign(un, dac, batch, d, d, mut dw)
+                for i in 0u64..d * d { t.tensors[dd].grad[i] += dw[i] }
+                t.recycle(move dw)
+            }
+            if t.tensors[bz].requires_grad || t.tensors[bc].requires_grad {
+                for r in 0u64..batch {
+                    for j in 0u64..d {
+                        if t.tensors[bz].requires_grad { t.tensors[bz].grad[j] += daz[r * d + j] }
+                        if t.tensors[bc].requires_grad { t.tensors[bc].grad[j] += dac[r * d + j] }
+                    }
+                }
+            }
+            if t.tensors[a].requires_grad || t.tensors[gain].requires_grad {
+                let dun = t.alloc_raw(batch * d)
+                matmul_abt_assign(daz, t.tensors[c].data, batch, d, d, mut dun)
+                let dun2 = t.alloc_raw(batch * d)
+                matmul_abt_assign(dac, t.tensors[dd].data, batch, d, d, mut dun2)
+                for r in 0u64..batch {
+                    let ss = 0.0f32
+                    for j in 0u64..d { ss += t.tensors[a].data[r * d + j] * t.tensors[a].data[r * d + j] }
+                    let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+                    let dot = 0.0f32
+                    for j in 0u64..d {
+                        let v = t.tensors[a].data[r * d + j] * inv
+                        let dn = dun[r * d + j] + dun2[r * d + j]
+                        if t.tensors[gain].requires_grad { t.tensors[gain].grad[j] += dn * v }
+                        dot += dn * t.tensors[gain].data[j] * v
+                    }
+                    if t.tensors[a].requires_grad {
+                        let coef = dot / d.to_f32()
+                        for j in 0u64..d {
+                            let v = t.tensors[a].data[r * d + j] * inv
+                            let dn = dun[r * d + j] + dun2[r * d + j]
+                            t.tensors[a].grad[r * d + j] += inv * (dn * t.tensors[gain].data[j] - v * coef)
+                        }
+                    }
+                }
+                t.recycle(move dun)
+                t.recycle(move dun2)
+            }
+            t.recycle(move daz)
+            t.recycle(move dac)
+        } else if op == OP_RMSNORM_MATVEC {
+            // a=W[rows,d] b=x[d] c=gain[d]
+            let c = t.nodes[idx].c
+            let rows = t.tensors[a].shape[0]
+            let d = t.tensors[a].shape[1]
+            let ss = 0.0f32
+            for j in 0u64..d { ss += t.tensors[b].data[j] * t.tensors[b].data[j] }
+            let inv = 1.0f32 / std.f32.sqrt(ss / d.to_f32() + 1.0e-6f32)
+            let normed = t.alloc(d)
+            for j in 0u64..d { normed[j] = t.tensors[c].data[j] * t.tensors[b].data[j] * inv }
+            let dnormed = t.alloc(d)
+            for o in 0u64..rows {
+                for j in 0u64..d {
+                    if t.tensors[a].requires_grad { t.tensors[a].grad[o * d + j] += g[o] * normed[j] }
+                    dnormed[j] += t.tensors[a].data[o * d + j] * g[o]
+                }
+            }
+            let dot = 0.0f32
+            for j in 0u64..d {
+                let v = t.tensors[b].data[j] * inv
+                if t.tensors[c].requires_grad { t.tensors[c].grad[j] += dnormed[j] * v }
+                dot += dnormed[j] * t.tensors[c].data[j] * v
+            }
+            if t.tensors[b].requires_grad {
+                let coef = dot / d.to_f32()
+                for j in 0u64..d {
+                    let v = t.tensors[b].data[j] * inv
+                    t.tensors[b].grad[j] += inv * (dnormed[j] * t.tensors[c].data[j] - v * coef)
+                }
+            }
+            t.recycle(normed)
+            t.recycle(dnormed)
+        }
+    }
+}
+
+/// SGD step over param ids.
+pub fn sgd_step(mut t: Tape, ids: [u64], lr: f32) {
+    for ii in 0u64..ids.len() {
+        let id = ids[ii]
+        for i in 0u64..t.tensors[id].data.len() {
+            t.tensors[id].data[i] -= lr * t.tensors[id].grad[i]
+        }
+    }
+}
+
+pub struct BtAdam {
+    pub m: Vec<f32>
+    pub v: Vec<f32>
+    pub step: u64
+}
+
+pub fn BtAdam.new(total_params: u64) -> BtAdam {
+    BtAdam { m: bt_zeros(total_params), v: bt_zeros(total_params), step: 0 }
+}
+
+/// BtAdam step; m/v are flat over the concatenation of param ids (same order
+/// every call). Returns nothing; grads are read, not cleared.
+pub fn BtAdam.update(mut opt: BtAdam, mut t: Tape, ids: [u64], lr: f32) {
+    opt.step += 1
+    let b1 = 0.9f32
+    let b2 = 0.999f32
+    let bc1 = 1.0f32 - std.f32.pow(b1, opt.step.to_f32())
+    let bc2 = 1.0f32 - std.f32.pow(b2, opt.step.to_f32())
+    let off = 0u64
+    for ii in 0u64..ids.len() {
+        let id = ids[ii]
+        for i in 0u64..t.tensors[id].data.len() {
+            let gr = t.tensors[id].grad[i]
+            opt.m[off + i] = b1 * opt.m[off + i] + (1.0f32 - b1) * gr
+            opt.v[off + i] = b2 * opt.v[off + i] + (1.0f32 - b2) * gr * gr
+            let mh = opt.m[off + i] / bc1
+            let vh = opt.v[off + i] / bc2
+            t.tensors[id].data[i] -= lr * mh / (std.f32.sqrt(vh) + 1.0e-8f32)
+        }
+        off += t.tensors[id].data.len()
+    }
+}

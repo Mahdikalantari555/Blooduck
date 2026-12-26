@@ -1,0 +1,66 @@
+namespace blooduck
+
+test "agent routes intents and fills slots" {
+    let a = route("remember that the duck lives on the cpu")
+    assert a.intent == "remember" && a.tool == "memory.teach"
+    assert a.slot_a.contains("duck lives")
+    let b = route("what do you know about the duck?")
+    assert b.intent == "recall" && b.tool == "memory.recall"
+    assert b.slot_a.contains("duck")
+    let c = route("decide: ship it | yes now | wait a week")
+    assert c.intent == "decide" && c.options.len() == 2
+    assert c.slot_a.contains("ship")
+    let d = route("choose between tea or coffee?")
+    assert d.intent == "decide" && d.options.len() == 2
+    let e = route("plan: reach the goal")
+    assert e.intent == "plan" && e.slot_a.contains("reach")
+    let f = route("flibberty gibbet nonsense")
+    assert f.intent == "unknown" && f.tool == "none.clarify"
+}
+
+test "agent validation enforces allowlist and schema" {
+    let bad_tool = AgentAction { intent: "x", tool: "shell.exec", slot_a: "rm", slot_b: "", options: [], confidence: 1.0 }
+    let (ok1, _w1) = validate_action(bad_tool)
+    assert !ok1
+    let no_opts = AgentAction { intent: "decide", tool: "decide.rank", slot_a: "ctx", slot_b: "", options: ["only"], confidence: 1.0 }
+    let (ok2, _w2) = validate_action(no_opts)
+    assert !ok2
+    let good = route("decide: ctx | a | b")
+    let (ok3, _w3) = validate_action(good)
+    assert ok3
+}
+
+test "agent turn grounds recall and abstains when unanswerable" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let mem = EpisodicMemory.new(100)
+    let state = AgentState.new()
+    let r1 = agent_turn(mut m, mut mem, mut state, "remember that geomind runs on the cpu", 10)
+    assert r1.status == "ok" && r1.grounded
+    assert r1.json.contains("geomind.agent.v1")
+    assert r1.json.contains("src-")
+    let r2 = agent_turn(mut m, mut mem, mut state, "what do you know about geomind?", 10)
+    assert r2.status == "ok" && r2.grounded
+    assert r2.json.contains("geomind runs")
+    let r3 = agent_turn(mut m, mut mem, mut state, "what do you know about zzqqxxyy?", 10)
+    assert r3.status == "abstain" && !r3.grounded
+    assert r3.json.contains("clarifying_question")
+    let r4 = agent_turn(mut m, mut mem, mut state, "blorp zingle", 10)
+    assert r4.status == "clarify"
+    assert state.turn == 4 && state.log.len() == 4
+}
+
+test "agent state round-trips" {
+    provide { std.sys.MemFs } {
+        let st = AgentState.new()
+        st.turn = 5
+        st.taught = 2
+        st.last_intent = "recall"
+        st.log.push("turn=5 intent=recall tool=memory.recall valid=true status=ok sources=1")
+        st.save("/agent.state")?
+        let back = AgentState.load("/agent.state")?
+        assert back.turn == 5 && back.taught == 2
+        assert back.last_intent == "recall"
+        assert back.log.len() == 1
+    }
+}

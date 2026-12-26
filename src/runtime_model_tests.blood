@@ -1,0 +1,123 @@
+namespace blooduck
+
+priv fn rt_close(a: f64, b: f64, tol: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < tol
+}
+
+/// Gate: tape encoder loss/grads/latent agree with hand-rolled BPTT on
+/// identical weights and data (mean over batch both sides).
+test "runtime encoder matches hand-rolled loss grads latent" {
+    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let m = Model.new(cfg, 99)
+    let batch = 3u64
+    let seq = 12u64
+    let rng = std.rand.seeded(5)
+    let inputs: Vec<u8> = []
+    let targets: Vec<u8> = []
+    for _i in 0u64..batch * seq {
+        inputs.push(rng.below(256).to_u8())
+        targets.push(rng.below(256).to_u8())
+    }
+    // hand-rolled reference
+    let grads_ref = zeros(cfg.param_count())
+    let loss_ref = 0.0f64
+    let lat_ref = zeros(batch * cfg.k)
+    for b in 0u64..batch {
+        let ins = inputs.slice(b * seq, (b + 1) * seq)
+        let tgs = targets.slice(b * seq, (b + 1) * seq)
+        let cache = m.forward(ins, tgs, [])
+        loss_ref += cache.loss / batch.to_f64()
+        m.chunk_latent(cache, mut lat_ref, b * cfg.k)
+        m.backward(cache, ins, tgs, [], [], mut grads_ref)
+    }
+    for i in 0u64..grads_ref.len() { grads_ref[i] /= batch.to_f32() }
+    // runtime path
+    let rt = RtTrainer.new(m)
+    let grads_rt = zeros(cfg.param_count())
+    let (loss_rt, lat_rt) = rt.loss_grads(inputs, targets, batch, seq, true, mut grads_rt, false, [], 1.0f32)
+    assert rt_close(loss_ref, loss_rt, 1.0e-4)
+    let worst = 0.0f64
+    for i in 0u64..grads_ref.len() {
+        let d = (grads_ref[i] - grads_rt[i]).to_f64()
+        let ad = if d < 0.0 { -d } else { d }
+        if ad > worst { worst = ad }
+    }
+    assert worst < 1.0e-4
+    for i in 0u64..batch * cfg.k {
+        assert rt_close(lat_ref[i].to_f64(), lat_rt[i].to_f64(), 1.0e-4)
+    }
+    // write-back / refresh round-trip preserves params exactly
+    let m2 = Model.new(cfg, 7)
+    rt.write_back(mut m2)
+    for i in 0u64..cfg.param_count() { assert m2.params[i] == m.params[i] }
+}
+
+/// Gate: tape MLP (JEPA predictor) matches hand-rolled Mlp fwd/bwd.
+test "runtime mlp matches hand-rolled" {
+    let sizes: Vec<u64> = [8u64, 16u64, 16u64, 8u64]
+    let mlp = Mlp.new(move sizes, 31, 0.1f32)
+    let rng = std.rand.seeded(3)
+    let batch = 4u64
+    let x = zeros(batch * 8)
+    for i in 0u64..batch * 8 { x[i] = rng.normal_f32() * 0.5f32 }
+    let dout = zeros(batch * 8)
+    for i in 0u64..batch * 8 { dout[i] = rng.normal_f32() * 0.3f32 }
+    let grads_ref = zeros(mlp.params.len())
+    let out_ref = zeros(batch * 8)
+    let dx_ref = zeros(batch * 8)
+    for b in 0u64..batch {
+        let cache = mlp.forward(x.slice(b * 8, (b + 1) * 8))
+        let o = Mlp.output(cache)
+        for i in 0u64..8 { out_ref[b * 8 + i] = o[i] }
+        let dx = mlp.backward(cache, dout.slice(b * 8, (b + 1) * 8), mut grads_ref)
+        for i in 0u64..8 { dx_ref[b * 8 + i] = dx[i] }
+    }
+    let (out_rt, dx_rt, grads_rt) = rt_mlp(mlp, move x, batch, move dout)
+    for i in 0u64..batch * 8 {
+        assert rt_close(out_ref[i].to_f64(), out_rt[i].to_f64(), 1.0e-4)
+        assert rt_close(dx_ref[i].to_f64(), dx_rt[i].to_f64(), 1.0e-4)
+    }
+    for i in 0u64..grads_ref.len() {
+        assert rt_close(grads_ref[i].to_f64(), grads_rt[i].to_f64(), 1.0e-4)
+    }
+}
+
+/// Gate: runtime-kernel decode step matches hand-rolled Model.step.
+test "runtime decode step matches model step" {
+    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let m = Model.new(cfg, 77)
+    let state_a = zeros(cfg.layers * cfg.d)
+    let state_b = zeros(cfg.layers * cfg.d)
+    let bytes: Vec<u8> = [82u8, 79u8, 77u8, 69u8, 79u8, 58u8, 10u8]
+    for i in 0u64..bytes.len() {
+        let la = m.step(bytes[i], mut state_a)
+        let lb = rt_decode_step(m, bytes[i], mut state_b)
+        for j in 0u64..256 {
+            assert rt_close(la[j].to_f64(), lb[j].to_f64(), 1.0e-4)
+        }
+    }
+    for i in 0u64..state_a.len() {
+        assert rt_close(state_a[i].to_f64(), state_b[i].to_f64(), 1.0e-5)
+    }
+}
+
+/// Gate: BTNS1 converter round-trip (BDUK1 model -> BTNS1 -> load via
+/// auto-detect) preserves params exactly; corrupt BTNS1 rejected.
+test "btns1 checkpoint round-trip via converter" {
+    provide { std.sys.Host } {
+    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let m = Model.new(cfg, 55)
+    m.step = 123
+    let path = "/tmp/blooduck-btns-test.btns"
+    save_checkpoint_btns(path, m)?
+    let loaded = load_checkpoint(path)?
+    assert loaded.model.cfg.d == 16
+    assert loaded.model.cfg.layers == 2
+    assert loaded.model.cfg.k == 8
+    assert !loaded.has_adam
+    for i in 0u64..cfg.param_count() {
+        assert loaded.model.params[i] == m.params[i]
+    }
+    }
+}

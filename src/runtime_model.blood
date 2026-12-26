@@ -1,0 +1,283 @@
+/// Blooduck model on the vendored bloodtensor runtime (runtime_*.blood).
+/// Blood-native only, zero Python, no transformer/attention: byte minGRU
+/// encoder + JEPA latent projection expressed as a tape graph over a
+/// persistent Module. Weights are registered transposed where the tape's
+/// x @ W convention differs from Blooduck's flat W @ x layout; the flat
+/// Model.params vector remains the checkpoint/Adam/leash representation,
+/// synced in/out of the Module. Optimizer stays Blooduck's flat Adam so
+/// BDUK1 Adam state and plastic ranges keep their exact meaning.
+namespace blooduck
+
+pub struct RtTrainer {
+    pub module: Module
+    pub cfg: Config
+    pub ids: Vec<u64>
+}
+
+/// Segment table in flat-layout order: (offset, rows, cols, transposed).
+/// rows/cols describe the flat segment; transposed segments are stored
+/// in the Module as [cols, rows] for x @ W.
+priv fn rt_segments(cfg: Config) -> Vec<u64> {
+    // flattened quads: off, rows, cols, transposed(0/1)
+    let d = cfg.d
+    let segs: Vec<u64> = []
+    segs.push(0); segs.push(256); segs.push(d); segs.push(0)
+    for l in 0u64..cfg.layers {
+        let off = cfg.layer_off(l)
+        segs.push(off); segs.push(d); segs.push(d); segs.push(1)
+        segs.push(off + d * d); segs.push(1); segs.push(d); segs.push(0)
+        segs.push(off + d * d + d); segs.push(d); segs.push(d); segs.push(1)
+        segs.push(off + 2 * d * d + d); segs.push(1); segs.push(d); segs.push(0)
+        segs.push(off + 2 * d * d + 2 * d); segs.push(1); segs.push(d); segs.push(0)
+    }
+    segs.push(cfg.head_gain_off()); segs.push(1); segs.push(d); segs.push(0)
+    segs.push(cfg.head_off()); segs.push(256); segs.push(d); segs.push(1)
+    segs.push(cfg.head_bias_off()); segs.push(1); segs.push(256); segs.push(0)
+    segs.push(cfg.proj_off()); segs.push(cfg.k); segs.push(d); segs.push(1)
+    segs.push(cfg.proj_bias_off()); segs.push(1); segs.push(cfg.k); segs.push(0)
+    segs
+}
+
+priv fn rt_segment_data(params: [f32], off: u64, rows: u64, cols: u64, transposed: u64) -> Vec<f32> {
+    let out = bt_zeros(rows * cols)
+    if transposed == 1 {
+        for r in 0u64..rows {
+            for c in 0u64..cols { out[c * rows + r] = params[off + r * cols + c] }
+        }
+    } else {
+        for i in 0u64..rows * cols { out[i] = params[off + i] }
+    }
+    out
+}
+
+pub fn RtTrainer.new(m: Model) -> RtTrainer {
+    let module = Module.new()
+    let ids: Vec<u64> = []
+    let segs = rt_segments(m.cfg)
+    let nseg = segs.len() / 4
+    for s in 0u64..nseg {
+        let off = segs[s * 4]
+        let rows = segs[s * 4 + 1]
+        let cols = segs[s * 4 + 2]
+        let tr = segs[s * 4 + 3]
+        let data = rt_segment_data(m.params, off, rows, cols, tr)
+        let shape: Vec<u64> = if tr == 1 { [cols, rows] } else if rows == 1 { [cols] } else { [rows, cols] }
+        ids.push(module.param(move data, move shape))
+    }
+    module.finalize()
+    RtTrainer { module: module, cfg: m.cfg, ids: ids }
+}
+
+/// Refresh Module weights from the flat model (after rollback / teach
+/// delta / checkpoint load mutated Model.params outside the runtime).
+pub fn RtTrainer.refresh(mut rt: RtTrainer, m: Model) {
+    let segs = rt_segments(rt.cfg)
+    let nseg = segs.len() / 4
+    for s in 0u64..nseg {
+        let data = rt_segment_data(m.params, segs[s * 4], segs[s * 4 + 1], segs[s * 4 + 2], segs[s * 4 + 3])
+        rt.module.set_buffer(rt.ids[s], data)
+    }
+}
+
+/// Copy Module weights back into the flat model.
+pub fn RtTrainer.write_back(rt: RtTrainer, mut m: Model) {
+    let segs = rt_segments(rt.cfg)
+    let nseg = segs.len() / 4
+    for s in 0u64..nseg {
+        let off = segs[s * 4]
+        let rows = segs[s * 4 + 1]
+        let cols = segs[s * 4 + 2]
+        let tr = segs[s * 4 + 3]
+        let data = rt.module.tape.tensors[rt.ids[s]].data
+        if tr == 1 {
+            for r in 0u64..rows {
+                for c in 0u64..cols { m.params[off + r * cols + c] = data[c * rows + r] }
+            }
+        } else {
+            for i in 0u64..rows * cols { m.params[off + i] = data[i] }
+        }
+    }
+}
+
+pub fn RtTrainer.names(rt: RtTrainer) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("embed")
+    for l in 0u64..rt.cfg.layers {
+        names.push("layer${l}.wz")
+        names.push("layer${l}.bz")
+        names.push("layer${l}.wc")
+        names.push("layer${l}.bc")
+        names.push("layer${l}.gain")
+    }
+    names.push("head_gain")
+    names.push("head")
+    names.push("head_bias")
+    names.push("proj")
+    names.push("proj_bias")
+    names
+}
+
+/// Batched tape forward (+ optional backward) over `batch` windows of
+/// length `seq`. inputs/targets are flat [batch*seq]. Returns
+/// (mean CE loss, chunk latents [batch*k] = proj(mean top-layer h)).
+/// Grads (flat layout, mean over batch) accumulate into `grads` when
+/// want_grad; zeroed first unless accumulate. dz_latent (empty or
+/// [batch*k], pre-scaled by caller) is injected into the latent before
+/// backward — the JEPA/SIGReg aux path. ce_scale scales the CE term
+/// (1 = normal; 0.5 when ctx+next windows share one update).
+pub fn RtTrainer.loss_grads(mut rt: RtTrainer, inputs: Vec<u8>, targets: Vec<u8>, batch: u64, seq: u64, want_grad: bool, mut grads: Vec<f32>, accumulate: bool, dz_latent: Vec<f32>, ce_scale: f32) -> (f64, Vec<f32>) {
+    let cfg = rt.cfg
+    let d = cfg.d
+    let layers = cfg.layers
+    rt.module.begin_step()
+    let embed_id = rt.ids[0]
+    // per-layer param ids: base = 1 + l*5 (wz, bz, wc, bc, gain)
+    let head_gain_id = rt.ids[1 + layers * 5]
+    let head_id = rt.ids[2 + layers * 5]
+    let head_bias_id = rt.ids[3 + layers * 5]
+    let proj_id = rt.ids[4 + layers * 5]
+    let proj_bias_id = rt.ids[5 + layers * 5]
+    let h_ids: Vec<u64> = []
+    for _l in 0u64..layers {
+        h_ids.push(rt.module.tape.tensor(bt_zeros(batch * d), [batch, d], false))
+    }
+    let loss_id = 0u64
+    let have_loss = false
+    let h_sum_id = 0u64
+    for tt in 0u64..seq {
+        let indices: Vec<u64> = []
+        for b in 0u64..batch { indices.push(inputs[b * seq + tt].to_u64()) }
+        let u_id = rt.module.tape.embedding(embed_id, move indices)
+        for l in 0u64..layers {
+            let base = 1 + l * 5
+            let h_new = rt.module.tape.bd_mingru(u_id, h_ids[l], rt.ids[base], rt.ids[base + 1], rt.ids[base + 2], rt.ids[base + 3], rt.ids[base + 4])
+            h_ids[l] = h_new
+            u_id = h_new
+        }
+        if tt == 0 {
+            h_sum_id = h_ids[layers - 1]
+        } else {
+            h_sum_id = rt.module.tape.add(h_sum_id, h_ids[layers - 1])
+        }
+        let hn = rt.module.tape.rmsnorm(h_ids[layers - 1], head_gain_id)
+        let logits = rt.module.tape.add_bias(rt.module.tape.matmul(hn, head_id), head_bias_id)
+        let tg: Vec<u64> = []
+        for b in 0u64..batch { tg.push(targets[b * seq + tt].to_u64()) }
+        let ce = rt.module.tape.cross_entropy(logits, move tg)
+        if have_loss {
+            loss_id = rt.module.tape.add(loss_id, ce)
+        } else {
+            loss_id = ce
+            have_loss = true
+        }
+    }
+    let mean_h = rt.module.tape.scale(h_sum_id, 1.0f32 / seq.to_f32())
+    let z_id = rt.module.tape.add_bias(rt.module.tape.matmul(mean_h, proj_id), proj_bias_id)
+    let z_out = rt.module.tape.tensors[z_id].data.clone()
+    let scaled_loss = rt.module.tape.scale(loss_id, ce_scale / seq.to_f32())
+    let loss = rt.module.tape.tensors[loss_id].data[0].to_f64() / seq.to_f64()
+    if want_grad {
+        if dz_latent.len() == batch * cfg.k {
+            rt.module.tape.add_grad(z_id, dz_latent)
+        }
+        rt.module.tape.backward(scaled_loss)
+        if !accumulate {
+            for i in 0u64..grads.len() { grads[i] = 0.0f32 }
+        }
+        let segs = rt_segments(cfg)
+        let nseg = segs.len() / 4
+        for s in 0u64..nseg {
+            let off = segs[s * 4]
+            let rows = segs[s * 4 + 1]
+            let cols = segs[s * 4 + 2]
+            let tr = segs[s * 4 + 3]
+            let g = rt.module.tape.tensors[rt.ids[s]].grad
+            if tr == 1 {
+                for r in 0u64..rows {
+                    for c in 0u64..cols { grads[off + r * cols + c] += g[c * rows + r] }
+                }
+            } else {
+                for i in 0u64..rows * cols { grads[off + i] += g[i] }
+            }
+        }
+    }
+    (loss, z_out)
+}
+
+/// Tape MLP (tanh hidden, linear out) forward + optional backward.
+/// x is flat [batch*sizes[0]]; dout empty = forward only.
+/// Returns (out [batch*sizes[-1]], dx, flat grads in Mlp layout).
+pub fn rt_mlp(mlp: Mlp, move x: Vec<f32>, batch: u64, move dout: Vec<f32>) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let module = Module.new()
+    let ids: Vec<u64> = []
+    let layers = mlp.sizes.len() - 1
+    for l in 0u64..layers {
+        let off = Mlp.layer_off(mlp.sizes, l)
+        let fan_in = mlp.sizes[l]
+        let fan_out = mlp.sizes[l + 1]
+        let w = rt_segment_data(mlp.params, off, fan_out, fan_in, 1)
+        ids.push(module.param(move w, [fan_in, fan_out]))
+        let bias = rt_segment_data(mlp.params, off + fan_out * fan_in, 1, fan_out, 0)
+        ids.push(module.param(move bias, [fan_out]))
+    }
+    module.finalize()
+    module.begin_step()
+    let n_in = x.len()
+    let cur = module.tape.tensor(move x, [batch, mlp.sizes[0]], true)
+    let x_id = cur
+    for l in 0u64..layers {
+        let y = module.tape.add_bias(module.tape.matmul(cur, ids[l * 2]), ids[l * 2 + 1])
+        cur = if l < layers - 1 { module.tape.tanh(y) } else { y }
+    }
+    let out = module.tape.tensors[cur].data.clone()
+    let grads = zeros(mlp.params.len())
+    let dx = zeros(n_in)
+    if dout.len() == out.len() && dout.len() > 0 {
+        // scalar surrogate sum(out * dout) via mul+sum with constant dout
+        let dconst = module.tape.tensor(move dout, [batch, mlp.sizes[layers]], false)
+        let loss = module.tape.sum(module.tape.mul(cur, dconst))
+        module.tape.backward(loss)
+        for i in 0u64..dx.len() { dx[i] = module.tape.tensors[x_id].grad[i] }
+        for l in 0u64..layers {
+            let off = Mlp.layer_off(mlp.sizes, l)
+            let fan_in = mlp.sizes[l]
+            let fan_out = mlp.sizes[l + 1]
+            let gw = module.tape.tensors[ids[l * 2]].grad
+            for r in 0u64..fan_out {
+                for c in 0u64..fan_in { grads[off + r * fan_in + c] = gw[c * fan_out + r] }
+            }
+            let gb = module.tape.tensors[ids[l * 2 + 1]].grad
+            for i in 0u64..fan_out { grads[off + fan_out * fan_in + i] = gb[i] }
+        }
+    }
+    (out, dx, grads)
+}
+
+/// Decode step on runtime kernels (acc4 matvec with offsets + fused
+/// norm): same math as the old hand-rolled Model.step.
+pub fn rt_decode_step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
+    let cfg = m.cfg
+    let d = cfg.d
+    let inp = zeros(d)
+    for i in 0u64..d { inp[i] = m.params[byte.to_u64() * d + i] }
+    let un = zeros(d)
+    let az = zeros(d)
+    let ac = zeros(d)
+    for l in 0u64..cfg.layers {
+        let off = cfg.layer_off(l)
+        let _r = rmsnorm(inp, 0, m.params, off + 2 * d * d + 2 * d, d, mut un, 0)
+        matvec_acc4_off(m.params, off, d, d, un, 0, m.params, off + d * d, mut az, 0)
+        matvec_acc4_off(m.params, off + d * d + d, d, d, un, 0, m.params, off + 2 * d * d + d, mut ac, 0)
+        for i in 0u64..d {
+            let zz = sigmoid(az[i])
+            let cc = std.f32.tanh(ac[i])
+            state[l * d + i] = (1.0f32 - zz) * state[l * d + i] + zz * cc
+            inp[i] = state[l * d + i]
+        }
+    }
+    let hn = zeros(d)
+    let _rh = rmsnorm(state, (cfg.layers - 1) * d, m.params, cfg.head_gain_off(), d, mut hn, 0)
+    let logits = zeros(256)
+    matvec_acc4_off(m.params, cfg.head_off(), 256, d, hn, 0, m.params, cfg.head_bias_off(), mut logits, 0)
+    logits
+}

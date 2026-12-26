@@ -1,0 +1,351 @@
+/// Vendored from ~/workspace/bloodtensor (2026-12-26), Blood-native, no Python.
+/// Namespace folded into blooduck; colliding symbols prefixed bt_/Bt.
+/// Dense f32 kernels. Row-major, contiguous. No FFI, no BLAS: pure Blood,
+/// so the compiler (LLVM) owns vectorization. Inner loops are written so
+/// LLVM can auto-vectorize: unit stride on the innermost dimension, no
+/// aliasing between out and inputs (separate buffers), simple bounds.
+namespace blooduck
+
+pub fn bt_zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _i in 0u64..n { v.push(0.0f32) }
+    v
+}
+
+pub fn bt_filled(n: u64, x: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _i in 0u64..n { v.push(x) }
+    v
+}
+
+/// C[m,n] = A[m,k] * B[k,n], naive ijk (inner loop strides over B columns).
+/// Kept as the honest baseline a first implementation would write.
+pub fn matmul_ijk(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let c = bt_zeros(m * n)
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let acc = 0.0f32
+            for p in 0u64..k { acc += a[i * k + p] * b[p * n + j] }
+            c[i * n + j] = acc
+        }
+    }
+    c
+}
+
+/// C[m,n] = A[m,k] * B[k,n], ikj order: inner loop is unit-stride over a
+/// row of B and a row of C, which LLVM vectorizes into FMA lanes.
+pub fn matmul_ikj(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let c = bt_zeros(m * n)
+    for i in 0u64..m {
+        for p in 0u64..k {
+            let av = a[i * k + p]
+            let brow = p * n
+            let crow = i * n
+            for j in 0u64..n { c[crow + j] += av * b[brow + j] }
+        }
+    }
+    c
+}
+
+/// C[m,n] += A[m,k] * B[k,n] into a caller-owned (pooled) buffer.
+/// Caller zeroes C first if it wants assignment rather than accumulation.
+pub fn matmul_ikj_into(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut c: Vec<f32>) {
+    for i in 0u64..m {
+        for p in 0u64..k {
+            let av = a[i * k + p]
+            let brow = p * n
+            let crow = i * n
+            for j in 0u64..n { c[crow + j] += av * b[brow + j] }
+        }
+    }
+}
+
+/// C[m,n] = A[m,k] * B[k,n] into a caller-owned buffer WITHOUT prior
+/// zeroing: the p=0 term assigns, later terms accumulate. For pooled
+/// temp buffers that would otherwise pay a full zeroing pass.
+pub fn matmul_ikj_assign(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut c: Vec<f32>) {
+    for i in 0u64..m {
+        let crow = i * n
+        let av0 = a[i * k]
+        for j in 0u64..n { c[crow + j] = av0 * b[j] }
+        for p in 1u64..k {
+            let av = a[i * k + p]
+            let brow = p * n
+            for j in 0u64..n { c[crow + j] += av * b[brow + j] }
+        }
+    }
+}
+
+/// C[m,n] = A^T @ B where A:[batch,m], B:[batch,n], assign (no zeroing).
+/// Avoids materializing A^T in recurrent backward (dW = x^T @ dz).
+pub fn matmul_atb_assign(a: [f32], b: [f32], batch: u64, m: u64, n: u64, mut c: Vec<f32>) {
+    for i in 0u64..m {
+        let crow = i * n
+        let av0 = a[i]
+        for j in 0u64..n { c[crow + j] = av0 * b[j] }
+        for p in 1u64..batch {
+            let av = a[p * m + i]
+            let brow = p * n
+            for j in 0u64..n { c[crow + j] += av * b[brow + j] }
+        }
+    }
+}
+
+/// C[m,n] = A @ B^T where A:[m,k], B:[n,k], assign (no zeroing).
+/// Avoids materializing B^T in recurrent backward (dx = dz @ W^T).
+/// Inner loop is a unit-stride reduction with 4 partial accumulators.
+pub fn matmul_abt_assign(a: [f32], b: [f32], m: u64, k: u64, n: u64, mut c: Vec<f32>) {
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let arow = i * k
+            let brow = j * k
+            let a0 = 0.0f32
+            let a1 = 0.0f32
+            let a2 = 0.0f32
+            let a3 = 0.0f32
+            let p = 0u64
+            while p + 4 <= k {
+                a0 += a[arow + p] * b[brow + p]
+                a1 += a[arow + p + 1] * b[brow + p + 1]
+                a2 += a[arow + p + 2] * b[brow + p + 2]
+                a3 += a[arow + p + 3] * b[brow + p + 3]
+                p += 4
+            }
+            let acc = (a0 + a1) + (a2 + a3)
+            while p < k {
+                acc += a[arow + p] * b[brow + p]
+                p += 1
+            }
+            c[i * n + j] = acc
+        }
+    }
+}
+
+/// out[cols,rows] = A[rows,cols]^T into a caller-owned buffer.
+pub fn transpose_into(a: [f32], rows: u64, cols: u64, mut out: Vec<f32>) {
+    for i in 0u64..rows {
+        for j in 0u64..cols { out[j * rows + i] = a[i * cols + j] }
+    }
+}
+
+/// Blocked ikj: tile rows/cols so B and C tiles stay in L1/L2.
+/// tile=64 f32 = 256B per row segment.
+pub fn matmul_blocked(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let c = bt_zeros(m * n)
+    let tile = 64u64
+    let ii = 0u64
+    while ii < m {
+        let imax = if ii + tile < m { ii + tile } else { m }
+        let jj = 0u64
+        while jj < n {
+            let jmax = if jj + tile < n { jj + tile } else { n }
+            for i in ii..imax {
+                for p in 0u64..k {
+                    let av = a[i * k + p]
+                    let brow = p * n
+                    let crow = i * n
+                    for j in jj..jmax { c[crow + j] += av * b[brow + j] }
+                }
+            }
+            jj += tile
+        }
+        ii += tile
+    }
+    c
+}
+
+/// y[rows] = W[rows,cols] * x[cols]. The decode/agent-inference shape.
+pub fn bt_matvec(w: [f32], rows: u64, cols: u64, x: [f32]) -> Vec<f32> {
+    let y = bt_zeros(rows)
+    for o in 0u64..rows {
+        let acc = 0.0f32
+        let base = o * cols
+        for i in 0u64..cols { acc += w[base + i] * x[i] }
+        y[o] = acc
+    }
+    y
+}
+
+/// In-place y += W*x with 4 partial accumulators (breaks the FMA latency
+/// chain so LLVM can keep multiple vector units busy).
+pub fn matvec_acc4(w: [f32], rows: u64, cols: u64, x: [f32], mut y: Vec<f32>) {
+    for o in 0u64..rows {
+        let base = o * cols
+        let a0 = 0.0f32
+        let a1 = 0.0f32
+        let a2 = 0.0f32
+        let a3 = 0.0f32
+        let i = 0u64
+        while i + 4 <= cols {
+            a0 += w[base + i] * x[i]
+            a1 += w[base + i + 1] * x[i + 1]
+            a2 += w[base + i + 2] * x[i + 2]
+            a3 += w[base + i + 3] * x[i + 3]
+            i += 4
+        }
+        let acc = (a0 + a1) + (a2 + a3)
+        while i < cols {
+            acc += w[base + i] * x[i]
+            i += 1
+        }
+        y[o] += acc
+    }
+}
+
+/// Offset variant for Blooduck's flat parameter layout:
+/// y[yoff..] = W[woff..] @ x[xoff..] + bias[boff..], acc4 accumulators.
+pub fn matvec_acc4_off(w: [f32], woff: u64, rows: u64, cols: u64, x: [f32], xoff: u64, bias: [f32], boff: u64, mut y: Vec<f32>, yoff: u64) {
+    for o in 0u64..rows {
+        let base = woff + o * cols
+        let a0 = 0.0f32
+        let a1 = 0.0f32
+        let a2 = 0.0f32
+        let a3 = 0.0f32
+        let i = 0u64
+        while i + 4 <= cols {
+            a0 += w[base + i] * x[xoff + i]
+            a1 += w[base + i + 1] * x[xoff + i + 1]
+            a2 += w[base + i + 2] * x[xoff + i + 2]
+            a3 += w[base + i + 3] * x[xoff + i + 3]
+            i += 4
+        }
+        let acc = (a0 + a1) + (a2 + a3)
+        while i < cols {
+            acc += w[base + i] * x[xoff + i]
+            i += 1
+        }
+        y[yoff + o] = acc + bias[boff + o]
+    }
+}
+
+/// SIGReg (LeJEPA Epps-Pulley anti-collapse) loss + gradient wrt latents.
+/// z: [batch,k], proj: [dirs,k] random directions, nodes t in [-2,2]
+/// step 0.25 (17 nodes). Loss = sum over dirs,nodes of
+/// (Re phi(t)-exp(-t^2/2))^2 + (Im phi(t))^2, phi = mean_i exp(i t p_i),
+/// p = z @ proj^T. dz is overwritten with dLoss/dz.
+///
+/// Reference implementation: direct trig per (dir,node,sample), twice.
+/// Kept for gradcheck/bench comparison; do not use in training.
+pub fn sigreg_ref(z: [f32], proj: [f32], batch: u64, k: u64, dirs: u64, mut dz: Vec<f32>) -> f32 {
+    let nodes = 17u64
+    let p = bt_zeros(batch * dirs)
+    for i in 0u64..batch {
+        for dd in 0u64..dirs {
+            let acc = 0.0f32
+            for j in 0u64..k { acc += z[i * k + j] * proj[dd * k + j] }
+            p[i * dirs + dd] = acc
+        }
+    }
+    let loss = 0.0f32
+    let dp = bt_zeros(batch * dirs)
+    for dd in 0u64..dirs {
+        for node in 0u64..nodes {
+            let tt = (node.to_f32() - 8.0f32) * 0.25f32
+            let re = 0.0f32
+            let im = 0.0f32
+            for i in 0u64..batch {
+                let ph = tt * p[i * dirs + dd]
+                re += std.f32.cos(ph)
+                im += std.f32.sin(ph)
+            }
+            re /= batch.to_f32()
+            im /= batch.to_f32()
+            let target = std.f32.exp(-0.5f32 * tt * tt)
+            loss += (re - target) * (re - target) + im * im
+            for i in 0u64..batch {
+                let ph = tt * p[i * dirs + dd]
+                dp[i * dirs + dd] += (2.0f32 / batch.to_f32()) * tt * (im * std.f32.cos(ph) - (re - target) * std.f32.sin(ph))
+            }
+        }
+    }
+    for i in 0u64..batch {
+        for j in 0u64..k {
+            let acc = 0.0f32
+            for dd in 0u64..dirs { acc += dp[i * dirs + dd] * proj[dd * k + j] }
+            dz[i * k + j] = acc
+        }
+    }
+    loss
+}
+
+/// Reusable SIGReg workspace: buffers persist across calls (no per-call
+/// allocation after the first), proj_t is the transposed projection.
+pub struct SigregWs {
+    pub p: Vec<f32>
+    pub dp: Vec<f32>
+    pub cs: Vec<f32>
+    pub proj_t: Vec<f32>
+    pub batch: u64
+    pub k: u64
+    pub dirs: u64
+}
+
+pub fn SigregWs.new(batch: u64, k: u64, dirs: u64, proj: [f32]) -> SigregWs {
+    let ws = SigregWs {
+        p: bt_zeros(batch * dirs),
+        dp: bt_zeros(batch * dirs),
+        cs: bt_zeros(dirs * 17 * batch * 2),
+        proj_t: bt_zeros(k * dirs),
+        batch: batch,
+        k: k,
+        dirs: dirs,
+    }
+    transpose_into(proj, dirs, k, mut ws.proj_t)
+    ws
+}
+
+/// Fused SIGReg loss+grad. The quadrature nodes are an arithmetic
+/// progression in t, so cos/sin(t*p) across nodes is a rotation
+/// recurrence: trig is evaluated once per (sample,dir) for the start
+/// angle -2p and once for the step 0.25p, instead of per node in both
+/// passes (139k trig calls -> 16k at b64/dirs64). cos/sin per node are
+/// cached in ws.cs for the gradient pass. 17 recurrence steps keep
+/// float drift ~1e-6, verified against sigreg_ref in tests.
+pub fn sigreg_fused(z: [f32], proj: [f32], mut ws: SigregWs, mut dz: Vec<f32>) -> f32 {
+    let batch = ws.batch
+    let k = ws.k
+    let dirs = ws.dirs
+    let nodes = 17u64
+    for i in 0u64..batch * dirs { ws.p[i] = 0.0f32; ws.dp[i] = 0.0f32 }
+    matmul_ikj_into(z, ws.proj_t, batch, k, dirs, mut ws.p)
+    let loss = 0.0f32
+    let bf = batch.to_f32()
+    for dd in 0u64..dirs {
+        // re/im per node for this direction
+        let re = bt_zeros(nodes)
+        let im = bt_zeros(nodes)
+        for i in 0u64..batch {
+            let pv = ws.p[i * dirs + dd]
+            // start angle t=-2: cos(-2p)=cos(2p), sin(-2p)=-sin(2p)
+            let c = std.f32.cos(2.0f32 * pv)
+            let s = -std.f32.sin(2.0f32 * pv)
+            let cd = std.f32.cos(0.25f32 * pv)
+            let sd = std.f32.sin(0.25f32 * pv)
+            for node in 0u64..nodes {
+                let base = ((dd * nodes + node) * batch + i) * 2
+                ws.cs[base] = c
+                ws.cs[base + 1] = s
+                re[node] += c
+                im[node] += s
+                let nc = c * cd - s * sd
+                s = s * cd + c * sd
+                c = nc
+            }
+        }
+        for node in 0u64..nodes {
+            let tt = (node.to_f32() - 8.0f32) * 0.25f32
+            let ren = re[node] / bf
+            let imn = im[node] / bf
+            let target = std.f32.exp(-0.5f32 * tt * tt)
+            loss += (ren - target) * (ren - target) + imn * imn
+            let coef = (2.0f32 / bf) * tt
+            for i in 0u64..batch {
+                let base = ((dd * nodes + node) * batch + i) * 2
+                ws.dp[i * dirs + dd] += coef * (imn * ws.cs[base] - (ren - target) * ws.cs[base + 1])
+            }
+        }
+    }
+    for i in 0u64..batch * k { dz[i] = 0.0f32 }
+    matmul_ikj_into(ws.dp, proj, batch, dirs, k, mut dz)
+    loss
+}

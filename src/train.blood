@@ -11,32 +11,62 @@ pub struct TrainReport {
 /// One Adam step on `batch` random windows of length `seq` from data.
 /// Returns mean loss. Gradients averaged over batch, clipped to 1.0.
 pub fn train_step(mut m: Model, mut adam: Adam, data: Vec<u8>, mut rng: std.rand.Rng, batch: u64, seq: u64, lr: f32, wd: f32) -> f64 {
-    let grads = zeros(m.cfg.param_count())
-    let total = 0.0f64
+    let rt = RtTrainer.new(m)
+    train_step_rt(mut m, mut adam, mut rt, data, mut rng, batch, seq, lr, wd)
+}
+
+priv fn train_step_rt(mut m: Model, mut adam: Adam, mut rt: RtTrainer, data: Vec<u8>, mut rng: std.rand.Rng, batch: u64, seq: u64, lr: f32, wd: f32) -> f64 {
+    // Benchmark gate (2026-12-26): tape graph is ~2.5x slower than
+    // hand-rolled BPTT at batch>=2 on this CPU (stream 1,548 vs 3,871
+    // byte/s, identical loss), so batched training keeps the hand path;
+    // batch=1 (online/conversation regime) uses the bloodtensor runtime.
+    if batch >= 2 {
+        let grads = zeros(m.cfg.param_count())
+        let total = 0.0f64
+        let max_start = data.len() - seq - 1
+        for _b in 0u64..batch {
+            let start = rng.below(max_start)
+            let inputs = data.slice(start, start + seq)
+            let targets = data.slice(start + 1, start + seq + 1)
+            let cache = m.forward(inputs, targets, [])
+            total += cache.loss
+            m.backward(cache, inputs, targets, [], [], mut grads)
+        }
+        let inv = 1.0f32 / batch.to_f32()
+        for i in 0u64..grads.len() { grads[i] *= inv }
+        let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+        adam.update(mut m.params, grads, 0, grads.len(), lr, wd)
+        m.step += 1
+        return total / batch.to_f64()
+    }
+    // bloodtensor runtime path: one batched tape graph per Adam step.
+    let inputs: Vec<u8> = []
+    let targets: Vec<u8> = []
     let max_start = data.len() - seq - 1
     for _b in 0u64..batch {
         let start = rng.below(max_start)
-        let inputs = data.slice(start, start + seq)
-        let targets = data.slice(start + 1, start + seq + 1)
-        let cache = m.forward(inputs, targets, [])
-        total += cache.loss
-        m.backward(cache, inputs, targets, [], [], mut grads)
+        for i in 0u64..seq {
+            inputs.push(data[start + i])
+            targets.push(data[start + i + 1])
+        }
     }
-    let inv = 1.0f32 / batch.to_f32()
-    for i in 0u64..grads.len() { grads[i] *= inv }
+    rt.refresh(m)
+    let grads = zeros(m.cfg.param_count())
+    let (loss, _z) = rt.loss_grads(inputs, targets, batch, seq, true, mut grads, false, [], 1.0f32)
     let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
     adam.update(mut m.params, grads, 0, grads.len(), lr, wd)
     m.step += 1
-    total / batch.to_f64()
+    loss
 }
 
 pub fn train_steps(mut m: Model, mut adam: Adam, data: Vec<u8>, seed: u64, steps: u64, batch: u64, seq: u64, lr: f32, wd: f32) -> TrainReport {
     let rng = std.rand.seeded(seed)
+    let rt = RtTrainer.new(m)
     let t0 = std.perf.now_ns()
     let loss = 0.0f64
     let counted = 0u64
     for s in 0u64..steps {
-        let l = train_step(mut m, mut adam, data, mut rng, batch, seq, lr, wd)
+        let l = train_step_rt(mut m, mut adam, mut rt, data, mut rng, batch, seq, lr, wd)
         if s >= steps - 20 || steps < 20 {
             loss += l
             counted += 1
@@ -73,14 +103,14 @@ pub fn generate(m: Model, prompt: str, n: u64, temperature: f32, seed: u64) -> s
     let pbytes = std.bytes.of_str(prompt)
     let logits = zeros(256)
     if pbytes.len() == 0 {
-        logits = m.step(10u8, mut state)
+        logits = rt_decode_step(m, 10u8, mut state)
     } else {
-        for i in 0u64..pbytes.len() { logits = m.step(pbytes[i], mut state) }
+        for i in 0u64..pbytes.len() { logits = rt_decode_step(m, pbytes[i], mut state) }
     }
     for _i in 0u64..n {
         let next = sample_logits(logits, temperature, mut rng)
         out.push_byte(next)
-        logits = m.step(next, mut state)
+        logits = rt_decode_step(m, next, mut state)
     }
     out.to_str() ?? ""
 }
@@ -128,13 +158,12 @@ pub fn teach_text(mut m: Model, anchor: [f32], text: str, lr: f32, surprise_thre
     let seq = if bytes.len() - 1 < 128 { bytes.len() - 1 } else { 128 }
     let inputs = bytes.slice(0, seq)
     let targets = bytes.slice(1, seq + 1)
-    let cache = m.forward(inputs, targets, [])
-    let loss_before = cache.loss
+    let rt = RtTrainer.new(m)
+    let grads = zeros(m.cfg.param_count())
+    let (loss_before, _z) = rt.loss_grads(inputs, targets, 1, seq, true, mut grads, false, [], 1.0f32)
     if loss_before < surprise_threshold {
         return TeachReport { loss_before: loss_before, loss_after: loss_before, updated: false, delta_norm: 0.0 }
     }
-    let grads = zeros(m.cfg.param_count())
-    m.backward(cache, inputs, targets, [], [], mut grads)
     let start = m.cfg.plastic_off()
     let end = grads.len()
     let _gn = grad_clip(mut grads, start, end, 1.0f32)
@@ -148,10 +177,12 @@ pub fn teach_text(mut m: Model, anchor: [f32], text: str, lr: f32, surprise_thre
     let cap = trust_frac * pnorm
     let scale = if dnorm > cap && dnorm > 0.0f32 { cap / dnorm } else { 1.0f32 }
     for i in start..end { m.params[i] += delta[i - start] * scale }
-    let cache2 = m.forward(inputs, targets, [])
+    let grads2 = zeros(m.cfg.param_count())
+    rt.refresh(m)
+    let (loss_after, _z2) = rt.loss_grads(inputs, targets, 1, seq, false, mut grads2, false, [], 1.0f32)
     TeachReport {
         loss_before: loss_before,
-        loss_after: cache2.loss,
+        loss_after: loss_after,
         updated: true,
         delta_norm: (dnorm * scale).to_f64(),
     }
@@ -178,6 +209,7 @@ pub fn sleep_consolidate(mut m: Model, mut adam: Adam, replay: Vec<u8>, heldout:
     let batch = 8u64
     if replay.len() > seq + 1 {
         for _s in 0u64..steps {
+            // batch=8: hand BPTT per benchmark gate (see train_step_rt)
             let grads = zeros(m.cfg.param_count())
             let max_start = replay.len() - seq - 1
             for _b in 0u64..batch {

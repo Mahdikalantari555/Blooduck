@@ -1,3 +1,6 @@
 src/.blood/
 blooduck
 models/*.bin
+models/*.anchor
+models/*.prelearn
+data/babylm/

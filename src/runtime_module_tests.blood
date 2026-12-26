@@ -1,0 +1,206 @@
+namespace blooduck
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < tol
+}
+
+test "persistent module trains without param cloning" {
+    let rng = std.rand.seeded(7)
+    let batch = 16u64
+    let din = 8u64
+    let hid = 32u64
+    let dout = 3u64
+    let xdata = bt_zeros(batch * din)
+    for i in 0u64..batch * din { xdata[i] = rng.normal_f32() }
+    let targets: Vec<u64> = []
+    for r in 0u64..batch { targets.push(if xdata[r * din] > 0.5f32 { 0u64 } else if xdata[r * din] < -0.5f32 { 2u64 } else { 1u64 }) }
+    let m = Module.new()
+    let xid = m.buffer(xdata, [batch, din], false)
+    let w1 = m.randn_param([din, hid], 0.3f32, 71)
+    let b1 = m.param(bt_zeros(hid), [hid])
+    let w2 = m.randn_param([hid, dout], 0.3f32, 72)
+    let b2 = m.param(bt_zeros(dout), [dout])
+    m.finalize()
+    let w1_before = m.tape.tensors[w1].data.clone()
+    let first = 0.0f32
+    let last = 0.0f32
+    for step in 0u64..60 {
+        m.begin_step()
+        // graph is truncated to the persistent mark every step
+        assert m.tape.tensors.len() == m.mark
+        let h = m.tape.gelu(m.tape.add_bias(m.tape.matmul(xid, w1), b1))
+        let logits = m.tape.add_bias(m.tape.matmul(h, w2), b2)
+        let loss = m.tape.cross_entropy(logits, targets.clone())
+        if step == 0 { first = m.tape.tensors[loss].data[0] }
+        last = m.tape.tensors[loss].data[0]
+        m.step_adam(loss, 0.01f32)
+    }
+    assert last < first * 0.5f32
+    // params persisted and actually moved; ids stable
+    let moved = 0.0f32
+    for i in 0u64..din * hid { moved += if m.tape.tensors[w1].data[i] > w1_before[i] { m.tape.tensors[w1].data[i] - w1_before[i] } else { w1_before[i] - m.tape.tensors[w1].data[i] } }
+    assert moved > 0.01f32
+    assert m.opt.step == 60
+    assert m.param_count() == din * hid + hid + hid * dout + dout
+}
+
+/// Fused minGRU vs unfused tape composition: same loss and grads.
+priv fn mingru_unfused_loss(move x: Vec<f32>, move h: Vec<f32>, move wz: Vec<f32>, move wh: Vec<f32>, batch: u64, d: u64, backward: bool) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let t = Tape.new()
+    let xid = t.tensor(x, [batch, d], true)
+    let hid = t.tensor(h, [batch, d], true)
+    let wzid = t.tensor(wz, [d, d], true)
+    let whid = t.tensor(wh, [d, d], true)
+    let z = t.sigmoid(t.matmul(xid, wzid))
+    let hg = t.matmul(xid, whid)
+    let diff = t.add(hg, t.scale(hid, -1.0f32))
+    let out = t.add(hid, t.mul(z, diff))
+    let sq = t.mul(out, out)
+    let loss = t.sum(sq)
+    if backward { t.backward(loss) }
+    (t.tensors[loss].data[0], t.tensors[xid].grad.clone(), t.tensors[hid].grad.clone(), t.tensors[wzid].grad.clone(), t.tensors[whid].grad.clone())
+}
+
+priv fn mingru_fused_loss(move x: Vec<f32>, move h: Vec<f32>, move wz: Vec<f32>, move wh: Vec<f32>, batch: u64, d: u64, backward: bool) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let t = Tape.new()
+    let xid = t.tensor(x, [batch, d], true)
+    let hid = t.tensor(h, [batch, d], true)
+    let wzid = t.tensor(wz, [d, d], true)
+    let whid = t.tensor(wh, [d, d], true)
+    let out = t.mingru(xid, hid, wzid, whid)
+    let sq = t.mul(out, out)
+    let loss = t.sum(sq)
+    if backward { t.backward(loss) }
+    (t.tensors[loss].data[0], t.tensors[xid].grad.clone(), t.tensors[hid].grad.clone(), t.tensors[wzid].grad.clone(), t.tensors[whid].grad.clone())
+}
+
+test "fused mingru matches unfused grads" {
+    let rng = std.rand.seeded(13)
+    let batch = 4u64
+    let d = 8u64
+    let x = bt_zeros(batch * d)
+    let h = bt_zeros(batch * d)
+    let wz = bt_zeros(d * d)
+    let wh = bt_zeros(d * d)
+    for i in 0u64..batch * d { x[i] = rng.normal_f32() * 0.5f32; h[i] = rng.normal_f32() * 0.5f32 }
+    for i in 0u64..d * d { wz[i] = rng.normal_f32() * 0.3f32; wh[i] = rng.normal_f32() * 0.3f32 }
+    let (lf, gxf, ghf, gwzf, gwhf) = mingru_fused_loss(x.clone(), h.clone(), wz.clone(), wh.clone(), batch, d, true)
+    let (lu, gxu, ghu, gwzu, gwhu) = mingru_unfused_loss(x.clone(), h.clone(), wz.clone(), wh.clone(), batch, d, true)
+    assert close(lf, lu, 1.0e-4f32)
+    for i in 0u64..batch * d {
+        assert close(gxf[i], gxu[i], 1.0e-4f32)
+        assert close(ghf[i], ghu[i], 1.0e-4f32)
+    }
+    for i in 0u64..d * d {
+        assert close(gwzf[i], gwzu[i], 1.0e-4f32)
+        assert close(gwhf[i], gwhu[i], 1.0e-4f32)
+    }
+    // numeric gradcheck spot entries on the fused path
+    let eps = 0.001f32
+    let checks: Vec<u64> = [0u64, 17u64, 63u64]
+    for ci in 0u64..checks.len() {
+        let i = checks[ci]
+        let wp = wz.clone()
+        wp[i] += eps
+        let wm = wz.clone()
+        wm[i] -= eps
+        let (lp, _a, _b, _c, _e) = mingru_fused_loss(x.clone(), h.clone(), wp, wh.clone(), batch, d, false)
+        let (lm, _a2, _b2, _c2, _e2) = mingru_fused_loss(x.clone(), h.clone(), wm, wh.clone(), batch, d, false)
+        assert close((lp - lm) / (2.0f32 * eps), gwzf[i], 0.01f32)
+    }
+}
+
+test "fused rmsnorm_matvec matches unfused grads" {
+    let rng = std.rand.seeded(17)
+    let rows = 6u64
+    let d = 8u64
+    let w = bt_zeros(rows * d)
+    let x = bt_zeros(d)
+    let gain = bt_filled(d, 1.0f32)
+    for i in 0u64..rows * d { w[i] = rng.normal_f32() * 0.4f32 }
+    for i in 0u64..d { x[i] = rng.normal_f32(); gain[i] = 0.8f32 + rng.normal_f32() * 0.1f32 }
+    // fused
+    let tf = Tape.new()
+    let wf = tf.tensor(w.clone(), [rows, d], true)
+    let xf = tf.tensor(x.clone(), [d], true)
+    let gf = tf.tensor(gain.clone(), [d], true)
+    let yf = tf.rmsnorm_matvec(wf, xf, gf)
+    let lossf = tf.sum(tf.mul(yf, yf))
+    tf.backward(lossf)
+    // unfused: rmsnorm over [1,d] then matvec
+    let tu = Tape.new()
+    let wu = tu.tensor(w.clone(), [rows, d], true)
+    let xu = tu.tensor(x.clone(), [1u64, d], true)
+    let gu = tu.tensor(gain.clone(), [d], true)
+    let normed = tu.rmsnorm(xu, gu)
+    let flat = tu.transpose(normed)
+    // transpose of [1,d] is [d,1]; use matmul w @ flat instead of matvec
+    let yu = tu.matmul(wu, flat)
+    let lossu = tu.sum(tu.mul(yu, yu))
+    tu.backward(lossu)
+    assert close(tf.tensors[lossf].data[0], tu.tensors[lossu].data[0], 1.0e-4f32)
+    for i in 0u64..rows * d { assert close(tf.tensors[wf].grad[i], tu.tensors[wu].grad[i], 1.0e-4f32) }
+    for i in 0u64..d {
+        assert close(tf.tensors[xf].grad[i], tu.tensors[xu].grad[i], 1.0e-4f32)
+        assert close(tf.tensors[gf].grad[i], tu.tensors[gu].grad[i], 1.0e-4f32)
+    }
+}
+
+test "fused sigreg matches reference loss and grad" {
+    let rng = std.rand.seeded(19)
+    let batch = 32u64
+    let k = 32u64
+    let dirs = 16u64
+    let z = bt_zeros(batch * k)
+    let proj = bt_zeros(dirs * k)
+    for i in 0u64..batch * k { z[i] = rng.normal_f32() }
+    for i in 0u64..dirs * k { proj[i] = rng.normal_f32() / 5.657f32 }
+    let dz_ref = bt_zeros(batch * k)
+    let loss_ref = sigreg_ref(z, proj, batch, k, dirs, mut dz_ref)
+    let ws = SigregWs.new(batch, k, dirs, proj)
+    let dz_fused = bt_zeros(batch * k)
+    let loss_fused = sigreg_fused(z, proj, mut ws, mut dz_fused)
+    assert close(loss_fused, loss_ref, 0.01f32)
+    let worst = 0.0f32
+    for i in 0u64..batch * k {
+        let d = if dz_fused[i] > dz_ref[i] { dz_fused[i] - dz_ref[i] } else { dz_ref[i] - dz_fused[i] }
+        if d > worst { worst = d }
+    }
+    assert worst < 0.01f32
+    // second call on same workspace (buffer reuse) gives identical result
+    let dz2 = bt_zeros(batch * k)
+    let loss2 = sigreg_fused(z, proj, mut ws, mut dz2)
+    assert close(loss2, loss_fused, 1.0e-6f32)
+    for i in 0u64..batch * k { assert close(dz2[i], dz_fused[i], 1.0e-6f32) }
+}
+
+test "checkpoint round-trip and corruption rejection" {
+    let m = Module.new()
+    let w = m.randn_param([4u64, 3u64], 0.5f32, 23)
+    let b = m.param([0.1f32, -0.2f32, 0.3f32], [3u64])
+    m.finalize()
+    let names: Vec<str> = ["encoder.w", "encoder.b"]
+    let bytes = m.checkpoint_bytes(names)
+    let orig_w = m.tape.tensors[w].data.clone()
+    // scramble, then load back
+    for i in 0u64..12 { m.tape.tensors[w].data[i] = 9.0f32 }
+    m.tape.tensors[b].data[0] = 9.0f32
+    assert m.load_checkpoint(bytes)
+    for i in 0u64..12 { assert m.tape.tensors[w].data[i] == orig_w[i] }
+    assert close(m.tape.tensors[b].data[0], 0.1f32, 1.0e-7f32)
+    // corrupt one payload byte: CRC must reject and not mutate
+    let bad = bytes.clone()
+    bad[20] = bad[20] ^ 0xFFu8
+    for i in 0u64..12 { m.tape.tensors[w].data[i] = 7.0f32 }
+    assert !m.load_checkpoint(bad)
+    assert m.tape.tensors[w].data[0] == 7.0f32
+    // truncated checkpoint rejected
+    assert !m.load_checkpoint(bytes[0..bytes.len() - 10])
+    // shape mismatch rejected
+    let m2 = Module.new()
+    let _w2 = m2.randn_param([3u64, 4u64], 0.5f32, 24)
+    let _b2 = m2.param(bt_zeros(3), [3u64])
+    m2.finalize()
+    assert !m2.load_checkpoint(bytes)
+}

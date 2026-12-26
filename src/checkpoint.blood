@@ -42,6 +42,9 @@ pub fn load_checkpoint(path: str) -> Loaded needs { std.sys.Fs } fails { Checkpo
     let data = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => fail CheckpointError { message: "cannot read checkpoint $path" },
     }
+    if data.len() >= 4 && data[0] == 66u8 && data[1] == 84u8 && data[2] == 78u8 && data[3] == 83u8 {
+        return load_checkpoint_btns(path)?
+    }
     if data.len() < 33 { fail CheckpointError { message: "checkpoint too small: $path" } }
     let stored_crc = std.bytes.load_u32_le(data, data.len() - 4)
     let body = data.slice(0, data.len() - 4)
@@ -71,4 +74,85 @@ pub fn load_checkpoint(path: str) -> Loaded needs { std.sys.Fs } fails { Checkpo
         adam.step = std.bytes.load_u32_le(data, base + 8 * n).to_u64() + (std.bytes.load_u32_le(data, base + 8 * n + 4).to_u64() << 32)
     }
     Loaded { model: m, adam: adam, has_adam: with_adam }
+}
+
+/// BTNS1 (bloodtensor runtime format) save: named tensors in registration
+/// order via Module.checkpoint_bytes. Adam state is NOT carried (BDUK1
+/// remains the resumable-training format); BTNS1 is the runtime/interchange
+/// format. Existing BDUK1 checkpoints load unchanged; load_checkpoint
+/// auto-detects BTNS1.
+pub fn save_checkpoint_btns(path: str, m: Model) needs { std.sys.Fs } fails { CheckpointError } {
+    let rt = RtTrainer.new(m)
+    let bytes = rt.module.checkpoint_bytes(rt.names())
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write checkpoint $path" },
+    }
+}
+
+priv fn btns_u16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn btns_u32(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for s in 0u64..4 { v |= data[at + s].to_u64() << (s * 8) }
+    v
+}
+
+priv fn btns_u64(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for s in 0u64..8 { v |= data[at + s].to_u64() << (s * 8) }
+    v
+}
+
+/// Infer Config from BTNS1 tensor shapes: embed [256,d], count = 6+5*layers,
+/// proj [d,k] is the second-to-last tensor.
+priv fn btns_config(data: [u8]) -> Config fails { CheckpointError } {
+    if data.len() < 13 { fail CheckpointError { message: "BTNS1 too small" } }
+    let count = btns_u32(data, 5)
+    if count < 11 || (count - 6) % 5 != 0 {
+        fail CheckpointError { message: "BTNS1 tensor count $count not a Blooduck model" }
+    }
+    let layers = (count - 6) / 5
+    let d = 0u64
+    let k = 0u64
+    let at = 9u64
+    for ii in 0u64..count {
+        if at + 2 > data.len() { fail CheckpointError { message: "BTNS1 truncated" } }
+        let name_len = btns_u16(data, at)
+        at += 2 + name_len
+        if at >= data.len() { fail CheckpointError { message: "BTNS1 truncated" } }
+        let ndim = data[at].to_u64()
+        at += 1
+        if at + ndim * 4 + 8 > data.len() { fail CheckpointError { message: "BTNS1 truncated" } }
+        if ii == 0 {
+            if ndim != 2 || btns_u32(data, at) != 256 {
+                fail CheckpointError { message: "BTNS1 first tensor is not embed[256,d]" }
+            }
+            d = btns_u32(data, at + 4)
+        }
+        if ii == count - 2 {
+            if ndim != 2 { fail CheckpointError { message: "BTNS1 proj tensor malformed" } }
+            k = btns_u32(data, at + 4)
+        }
+        at += ndim * 4
+        let numel = btns_u64(data, at)
+        at += 8 + numel * 4
+    }
+    if d == 0 || k == 0 { fail CheckpointError { message: "BTNS1 config inference failed" } }
+    Config { d: d, layers: layers, k: k }
+}
+
+pub fn load_checkpoint_btns(path: str) -> Loaded needs { std.sys.Fs } fails { CheckpointError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read checkpoint $path" },
+    }
+    let cfg = btns_config(data)?
+    let m = Model.new(cfg, 0)
+    let rt = RtTrainer.new(m)
+    if !rt.module.load_checkpoint(data) {
+        fail CheckpointError { message: "BTNS1 validation failed: $path" }
+    }
+    rt.write_back(mut m)
+    Loaded { model: m, adam: Adam.new(cfg.param_count()), has_adam: false }
 }

@@ -1,0 +1,254 @@
+/// Online learning DURING conversation (Mahdi, 2026-12-26): agent/chat
+/// turns may update weights on the conversation itself, in addition to
+/// episodic-memory writes. Design choices, deliberately conservative:
+///  - OFF by default. Conversation data is user data; training on it must
+///    be explicit consent, not a surprise. `--learn` turns it on for this
+///    turn and persists the setting in agent state; `--no-learn` turns it
+///    off (also persisted). Every reply JSON reports whether it learned.
+///  - Bounded: at most LEARN_MAX_STEPS plastic-range SGD steps per turn
+///    (default 4), surprise gate, small LR, gradient clip, trust-region
+///    cap and anchor leash (teach_text in train.blood). Chat latency cost
+///    is measured per turn and reported in the reply.
+///  - Guarded: a fixed probe slice (held-out tail of --probe-data) is
+///    scored before/after the turn; if probe loss worsens beyond
+///    --learn-probe-max-worsen nats, the turn's weight update is rolled
+///    back wholesale. The anchor is the pre-learning checkpoint
+///    (<model>.anchor), created on the first learn turn, so cumulative
+///    drift is leashed to where the model was before conversation learning.
+///  - Reversible: the first learn turn also saves <model>.prelearn;
+///    `agent --reset-learn` restores it and turns learning off.
+///  - Local only: no network capability exists in the CLI; conversation
+///    text trains the local checkpoint and is stored in local memory/state
+///    files the user controls.
+/// What trains: the user's turn text (for `remember` turns, the fact slot,
+/// which is the clean statement). The grounded answer does NOT train by
+/// default — training on own/memory-verbatim output is self-reinforcement;
+/// `--learn-answer` opts into it explicitly.
+namespace blooduck
+
+pub const LEARN_MAX_STEPS: u64 = 16
+pub const LEARN_DEFAULT_STEPS: u64 = 4
+pub const LEARN_DEFAULT_LR: f32 = 0.01f32
+pub const LEARN_DEFAULT_SURPRISE: f64 = 1.0
+pub const LEARN_DEFAULT_TRUST: f32 = 0.05f32
+pub const LEARN_DEFAULT_ANCHOR_BETA: f32 = 0.001f32
+pub const LEARN_DEFAULT_PROBE_MAX_WORSEN: f64 = 0.05
+
+pub struct LearnConfig {
+    pub enabled: bool
+    pub steps: u64
+    pub lr: f32
+    pub surprise: f64
+    pub trust_frac: f32
+    pub anchor_beta: f32
+    pub probe_max_worsen: f64
+    pub learn_answer: bool
+}
+
+pub fn LearnConfig.off() -> LearnConfig {
+    LearnConfig {
+        enabled: false, steps: LEARN_DEFAULT_STEPS, lr: LEARN_DEFAULT_LR,
+        surprise: LEARN_DEFAULT_SURPRISE, trust_frac: LEARN_DEFAULT_TRUST,
+        anchor_beta: LEARN_DEFAULT_ANCHOR_BETA,
+        probe_max_worsen: LEARN_DEFAULT_PROBE_MAX_WORSEN, learn_answer: false,
+    }
+}
+
+/// Hard bound: requested steps are clamped to [0, LEARN_MAX_STEPS] so a
+/// flag typo can never turn a chat turn into a training run.
+pub fn learn_bounded_steps(requested: u64) -> u64 {
+    if requested > LEARN_MAX_STEPS { LEARN_MAX_STEPS } else { requested }
+}
+
+@derive(Copy)
+pub struct LearnReport {
+    pub attempted: bool
+    pub updated: bool
+    pub rolled_back: bool
+    pub steps_done: u64
+    pub loss_before: f64
+    pub loss_after: f64
+    pub probe_before: f64
+    pub probe_after: f64
+    pub delta_norm: f64
+    pub ms: f64
+}
+
+pub fn LearnReport.none() -> LearnReport {
+    LearnReport {
+        attempted: false, updated: false, rolled_back: false, steps_done: 0,
+        loss_before: 0.0, loss_after: 0.0, probe_before: -1.0, probe_after: -1.0,
+        delta_norm: 0.0, ms: 0.0,
+    }
+}
+
+/// Probe loss on a fixed slice (seq 64, <=8 windows: cheap enough per turn,
+/// stable enough to catch damage; -1 when no probe supplied).
+pub fn probe_loss(m: Model, probe: Vec<u8>) -> f64 {
+    if probe.len() < 65 { return -1.0 }
+    eval_loss(m, probe, 64, 8)
+}
+
+/// One conversation turn's bounded online weight update on `text`.
+/// Snapshot -> up to cfg.steps teach_text steps (surprise gate can stop
+/// early) -> probe guard -> rollback whole turn if probe worsened beyond
+/// cfg.probe_max_worsen. Anchor leash is inside teach_text.
+pub fn online_learn_turn(mut m: Model, anchor: [f32], text: str, cfg: LearnConfig, probe: Vec<u8>) -> LearnReport {
+    let t0 = std.perf.now_ns()
+    let rep = LearnReport.none()
+    if !cfg.enabled || text.len() < 2 {
+        rep.ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+        return rep
+    }
+    rep.attempted = true
+    let snapshot = m.params.clone()
+    let snapshot_step = m.step
+    rep.probe_before = probe_loss(m, probe)
+    let cap = learn_bounded_steps(cfg.steps)
+    for _s in 0u64..cap {
+        let tr = teach_text(mut m, anchor, text, cfg.lr, cfg.surprise, cfg.trust_frac, cfg.anchor_beta)
+        if rep.steps_done == 0 { rep.loss_before = tr.loss_before }
+        rep.loss_after = tr.loss_after
+        if !tr.updated { break }
+        rep.updated = true
+        rep.steps_done += 1
+        rep.delta_norm += tr.delta_norm
+        m.step += 1
+    }
+    rep.probe_after = probe_loss(m, probe)
+    if rep.updated && rep.probe_before >= 0.0 && rep.probe_after > rep.probe_before + cfg.probe_max_worsen {
+        m.params = snapshot
+        m.step = snapshot_step
+        rep.rolled_back = true
+        rep.updated = false
+        rep.probe_after = rep.probe_before
+    }
+    rep.ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    rep
+}
+
+/// Bounded tail slice of a file for the probe (never loads it whole).
+pub fn read_probe_tail(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot open probe data $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot stat probe data $path" },
+    }
+    let take = if size < max_bytes { size } else { max_bytes }
+    let buf = std.bytes.Bytes.new()
+    let _n = try { std.sys.Fs.read_at(fd, size - take, take, mut buf)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot read probe data $path" },
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+
+priv fn fact_probe_nll(mm: Model, facts: Vec<(str, str, str)>) -> f64 {
+    let total = 0.0f64
+    for i in 0u64..facts.len() {
+        let (name, good, _bad) = facts[i]
+        let (mean_nll, _t) = option_nll(mm, "the $name is ", good)
+        total += mean_nll
+    }
+    total / facts.len().to_f64()
+}
+
+priv fn fact_probe_decide(mm: Model, facts: Vec<(str, str, str)>) -> u64 {
+    let correct = 0u64
+    for i in 0u64..facts.len() {
+        let (name, good, bad) = facts[i]
+        let mem_empty = EpisodicMemory.new(10)
+        let options: Vec<str> = if i % 2 == 0 { [good.clone(), bad.clone()] } else { [bad.clone(), good.clone()] }
+        let dec = decide(mm, mut mem_empty, "the $name is ", options, 0.0, 0.0, 99.0)
+        if dec.ranked[0].option == good { correct += 1 }
+    }
+    correct
+}
+
+/// Scripted-conversation evaluation of conversation learning. Teaches novel
+/// facts through agent turns with --learn semantics, then probes with
+/// episodic memory EMPTY (weights only): fact-completion NLL and decide
+/// accuracy before/after, after checkpoint save+reload (restart), and
+/// after a poisoning run of repeated conflicting turns. Retention =
+/// Shakespeare held-out probe. Latency = added ms per learn turn.
+priv fn exp_learn(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let _seed = flag_u64(args, "--seed", 42)
+    let data = read_data("data/tinyshakespeare.txt")?
+    let split = data.len() - data.len() / 10
+    let held = data.slice(split, data.len())
+    let probe = held.slice(0, 16384)
+    let loaded = load_or_fail("models/blooduck.bin")?
+    let m = clone_model(loaded.model)
+    let anchor = m.params.clone()
+    let cfg = LearnConfig.off()
+    cfg.enabled = true
+
+    // novel entities/values the base model cannot know
+    let facts: Vec<(str, str, str)> = [
+        ("zorblat", "crimson", "green"), ("quindle", "violet", "orange"),
+        ("frammis", "silver", "purple"), ("tumbrel", "golden", "black"),
+        ("wexford", "copper", "yellow"), ("jumblet", "scarlet", "brown"),
+        ("pellinor", "amber", "white"), ("driscol", "indigo", "pink"),
+        ("vantor", "turquoise", "grey"), ("selkie", "magenta", "blue"),
+    ]
+    let nll_before = fact_probe_nll(m, facts)
+    let decide_before = fact_probe_decide(m, facts)
+    let probe_before = eval_loss(m, held, 128, 60)
+
+    // conversation: 3 rounds of remember turns, learning on, memory writes
+    // happen too but probes below use empty memory (weights only)
+    let mem = EpisodicMemory.new(20000)
+    let state = AgentState.new()
+    let learn_ms: Vec<f64> = []
+    let updated_turns = 0u64
+    let rolled = 0u64
+    for _round in 0u64..3 {
+        for i in 0u64..facts.len() {
+            let (name, good, _bad) = facts[i]
+            let reply = agent_turn_learn(mut m, mut mem, mut state,
+                "remember that the $name is $good", 10, cfg, anchor, probe)
+            learn_ms.push(reply.learn.ms)
+            if reply.learn.updated { updated_turns += 1 }
+            if reply.learn.rolled_back { rolled += 1 }
+        }
+    }
+    let nll_after = fact_probe_nll(m, facts)
+    let decide_after = fact_probe_decide(m, facts)
+    let probe_after = eval_loss(m, held, 128, 60)
+    // memory-assisted recall for contrast (retrieval, not weights)
+    let recall_ok = 0u64
+    for i in 0u64..facts.len() {
+        let (name, good, _bad) = facts[i]
+        let hits = mem.recall(name, 1, 0.35f32)
+        if hits.len() > 0 && hits[0].text.contains(good) { recall_ok += 1 }
+    }
+
+    // restart persistence: save, reload, probe weights-only again
+    let adam = Adam.new(m.cfg.param_count())
+    save_or_fail("models/learn-eval.bin", m, adam, true)?
+    let reloaded = load_or_fail("models/learn-eval.bin")?
+    let nll_restart = fact_probe_nll(reloaded.model, facts)
+    let decide_restart = fact_probe_decide(reloaded.model, facts)
+
+    // poisoning: 20 conflicting turns on one fact + junk, guard must bound damage
+    let probe_pre_poison = eval_loss(m, held, 128, 60)
+    let poison_rolled = 0u64
+    for i in 0u64..20 {
+        let text = if i % 2 == 0 {
+            "remember that the zorblat is green and zxqvkj wobble frobnicate"
+        } else {
+            "remember that the zorblat is green qqqq zzzz xxxx jjjj"
+        }
+        let reply = agent_turn_learn(mut m, mut mem, mut state, text, 10, cfg, anchor, probe)
+        if reply.learn.rolled_back { poison_rolled += 1 }
+    }
+    let probe_post_poison = eval_loss(m, held, 128, 60)
+    let (zorblat_green_nll, _tg) = option_nll(m, "the zorblat is ", "green")
+    let (zorblat_crimson_nll, _tc) = option_nll(m, "the zorblat is ", "crimson")
+
+    sort_f64(mut learn_ms)
+    let json = "{\"experiment\":\"learn\",\"facts\":${facts.len()},\"rounds\":3,\"learn_steps_per_turn\":${cfg.steps},\"learn_lr\":${fmt_f64(cfg.lr.to_f64(), 4)},\"updated_turns\":$updated_turns,\"rolled_back_turns\":$rolled,\"fact_nll_before\":${fmt_f64(nll_before, 4)},\"fact_nll_after\":${fmt_f64(nll_after, 4)},\"fact_nll_after_restart\":${fmt_f64(nll_restart, 4)},\"decide_weights_only_before\":$decide_before,\"decide_weights_only_after\":$decide_after,\"decide_weights_only_after_restart\":$decide_restart,\"recall_with_memory\":$recall_ok,\"heldout_before\":${fmt_f64(probe_before, 4)},\"heldout_after\":${fmt_f64(probe_after, 4)},\"heldout_pre_poison\":${fmt_f64(probe_pre_poison, 4)},\"heldout_post_poison\":${fmt_f64(probe_post_poison, 4)},\"poison_turns\":20,\"poison_rolled_back\":$poison_rolled,\"zorblat_crimson_nll_post_poison\":${fmt_f64(zorblat_crimson_nll, 4)},\"zorblat_green_nll_post_poison\":${fmt_f64(zorblat_green_nll, 4)},\"learn_ms_p50\":${fmt_f64(percentile(learn_ms, 0.5), 1)},\"learn_ms_p95\":${fmt_f64(percentile(learn_ms, 0.95), 1)},\"note\":\"fact probes use EMPTY episodic memory (weights only); recall_with_memory is retrieval for contrast; heldout = Shakespeare tail 60 windows; poisoning = 20 conflicting zorblat turns\"}"
+    write_result("learn", json)?
+}

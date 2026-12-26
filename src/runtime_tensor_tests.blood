@@ -1,0 +1,192 @@
+namespace blooduck
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d < tol
+}
+
+test "matmul kernels agree" {
+    let rng = std.rand.seeded(3)
+    let m = 17u64
+    let k = 13u64
+    let n = 19u64
+    let a = bt_zeros(m * k)
+    let b = bt_zeros(k * n)
+    for i in 0u64..m * k { a[i] = rng.normal_f32() }
+    for i in 0u64..k * n { b[i] = rng.normal_f32() }
+    let c1 = matmul_ijk(a, b, m, k, n)
+    let c2 = matmul_ikj(a, b, m, k, n)
+    let c3 = matmul_blocked(a, b, m, k, n)
+    for i in 0u64..m * n {
+        assert approx(c1[i], c2[i], 1.0e-4f32)
+        assert approx(c1[i], c3[i], 1.0e-4f32)
+    }
+}
+
+test "softmax rows sum to one" {
+    let t = Tape.new()
+    let x = t.tensor([1.0f32, 2.0f32, 3.0f32, -1.0f32, 0.0f32, 1.0f32], [2u64, 3u64], true)
+    let y = t.softmax(x)
+    assert approx(t.tensors[y].data[0] + t.tensors[y].data[1] + t.tensors[y].data[2], 1.0f32, 1.0e-6f32)
+    assert approx(t.tensors[y].data[3] + t.tensors[y].data[4] + t.tensors[y].data[5], 1.0f32, 1.0e-6f32)
+}
+
+/// Composite loss used for numeric gradcheck:
+/// embedding -> rmsnorm -> matmul -> gelu -> add_bias -> cross_entropy,
+/// plus a silu/mul branch. Returns (loss, grads of w, gain, proj, bias).
+priv fn composite(move w: Vec<f32>, move gain: Vec<f32>, move proj: Vec<f32>, move bias: Vec<f32>, backward: bool) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let t = Tape.new()
+    let wid = t.tensor(w, [8u64, 4u64], true)
+    let gid = t.tensor(gain, [4u64], true)
+    let pid = t.tensor(proj, [4u64, 3u64], true)
+    let bid = t.tensor(bias, [3u64], true)
+    let e = t.embedding(wid, [1u64, 3u64, 3u64, 7u64])
+    let normed = t.rmsnorm(e, gid)
+    let h = t.matmul(normed, pid)
+    let act = t.gelu(h)
+    let biased = t.add_bias(act, bid)
+    let loss = t.cross_entropy(biased, [0u64, 2u64, 1u64, 2u64])
+    if backward { t.backward(loss) }
+    (t.tensors[loss].data[0], t.tensors[wid].grad.clone(), t.tensors[gid].grad.clone(), t.tensors[pid].grad.clone(), t.tensors[bid].grad.clone())
+}
+
+test "autograd gradcheck composite" {
+    let rng = std.rand.seeded(11)
+    let w = bt_zeros(32)
+    let gain = bt_filled(4, 1.0f32)
+    let proj = bt_zeros(12)
+    let bias = bt_zeros(3)
+    for i in 0u64..32 { w[i] = rng.normal_f32() * 0.5f32 }
+    for i in 0u64..12 { proj[i] = rng.normal_f32() * 0.5f32 }
+    for i in 0u64..3 { bias[i] = rng.normal_f32() * 0.1f32 }
+    let (_l, gw, gg, gp, gb) = composite(w.clone(), gain.clone(), proj.clone(), bias.clone(), true)
+    let eps = 0.001f32
+    let worst = 0.0f32
+    // check a sample of entries in each param
+    let checks: Vec<u64> = [0u64, 5u64, 13u64, 27u64, 31u64]
+    for ci in 0u64..checks.len() {
+        let i = checks[ci]
+        let wp = w.clone()
+        wp[i] += eps
+        let wm = w.clone()
+        wm[i] -= eps
+        let (lp, _a, _b, _c, _d) = composite(wp, gain.clone(), proj.clone(), bias.clone(), false)
+        let (lm, _a2, _b2, _c2, _d2) = composite(wm, gain.clone(), proj.clone(), bias.clone(), false)
+        let num = (lp - lm) / (2.0f32 * eps)
+        let d = if num > gw[i] { num - gw[i] } else { gw[i] - num }
+        if d > worst { worst = d }
+    }
+    for i in 0u64..4 {
+        let gp2 = gain.clone()
+        gp2[i] += eps
+        let gm2 = gain.clone()
+        gm2[i] -= eps
+        let (lp, _a, _b, _c, _d) = composite(w.clone(), gp2, proj.clone(), bias.clone(), false)
+        let (lm, _a2, _b2, _c2, _d2) = composite(w.clone(), gm2, proj.clone(), bias.clone(), false)
+        let num = (lp - lm) / (2.0f32 * eps)
+        let d = if num > gg[i] { num - gg[i] } else { gg[i] - num }
+        if d > worst { worst = d }
+    }
+    for i in 0u64..12 {
+        let pp = proj.clone()
+        pp[i] += eps
+        let pm = proj.clone()
+        pm[i] -= eps
+        let (lp, _a, _b, _c, _d) = composite(w.clone(), gain.clone(), pp, bias.clone(), false)
+        let (lm, _a2, _b2, _c2, _d2) = composite(w.clone(), gain.clone(), pm, bias.clone(), false)
+        let num = (lp - lm) / (2.0f32 * eps)
+        let d = if num > gp[i] { num - gp[i] } else { gp[i] - num }
+        if d > worst { worst = d }
+    }
+    for i in 0u64..3 {
+        let bp = bias.clone()
+        bp[i] += eps
+        let bm = bias.clone()
+        bm[i] -= eps
+        let (lp, _a, _b, _c, _d) = composite(w.clone(), gain.clone(), proj.clone(), bp, false)
+        let (lm, _a2, _b2, _c2, _d2) = composite(w.clone(), gain.clone(), proj.clone(), bm, false)
+        let num = (lp - lm) / (2.0f32 * eps)
+        let d = if num > gb[i] { num - gb[i] } else { gb[i] - num }
+        if d > worst { worst = d }
+    }
+    assert worst < 0.01f32
+}
+
+priv fn ln_loss(move x: Vec<f32>, move gain: Vec<f32>, backward: bool) -> (f32, Vec<f32>, Vec<f32>) {
+    let t = Tape.new()
+    let xid = t.tensor(x, [2u64, 4u64], true)
+    let gid = t.tensor(gain, [4u64], true)
+    let n = t.layernorm(xid, gid)
+    let s = t.silu(n)
+    let sq = t.mul(s, s)
+    let loss = t.sum(sq)
+    if backward { t.backward(loss) }
+    (t.tensors[loss].data[0], t.tensors[xid].grad.clone(), t.tensors[gid].grad.clone())
+}
+
+test "layernorm and silu gradcheck" {
+    let x: Vec<f32> = [0.5f32, -1.2f32, 2.0f32, 0.1f32, -0.3f32, 0.9f32, -2.0f32, 1.4f32]
+    let gain: Vec<f32> = [1.0f32, 0.8f32, 1.2f32, 0.9f32]
+    let (_l, gx, gg) = ln_loss(x.clone(), gain.clone(), true)
+    let eps = 0.001f32
+    for i in 0u64..8 {
+        let xp = x.clone()
+        xp[i] += eps
+        let xm = x.clone()
+        xm[i] -= eps
+        let (lp, _a, _b) = ln_loss(xp, gain.clone(), false)
+        let (lm, _a2, _b2) = ln_loss(xm, gain.clone(), false)
+        assert approx((lp - lm) / (2.0f32 * eps), gx[i], 0.01f32)
+    }
+    for i in 0u64..4 {
+        let gp = gain.clone()
+        gp[i] += eps
+        let gm = gain.clone()
+        gm[i] -= eps
+        let (lp, _a, _b) = ln_loss(x.clone(), gp, false)
+        let (lm, _a2, _b2) = ln_loss(x.clone(), gm, false)
+        assert approx((lp - lm) / (2.0f32 * eps), gg[i], 0.01f32)
+    }
+}
+
+test "adam training reduces mlp loss" {
+    let rng = std.rand.seeded(5)
+    let batch = 16u64
+    let din = 8u64
+    let hid = 32u64
+    let dout = 3u64
+    let xdata = bt_zeros(batch * din)
+    for i in 0u64..batch * din { xdata[i] = rng.normal_f32() }
+    let targets: Vec<u64> = []
+    for r in 0u64..batch { targets.push(if xdata[r * din] > 0.5f32 { 0u64 } else if xdata[r * din] < -0.5f32 { 2u64 } else { 1u64 }) }
+    let w1 = bt_zeros(din * hid)
+    let b1 = bt_zeros(hid)
+    let w2 = bt_zeros(hid * dout)
+    let b2 = bt_zeros(dout)
+    for i in 0u64..din * hid { w1[i] = rng.normal_f32() * 0.3f32 }
+    for i in 0u64..hid * dout { w2[i] = rng.normal_f32() * 0.3f32 }
+    let opt = BtAdam.new(din * hid + hid + hid * dout + dout)
+    let first = 0.0f32
+    let last = 0.0f32
+    for step in 0u64..60 {
+        let t = Tape.new()
+        let xid = t.tensor(xdata.clone(), [batch, din], false)
+        let w1id = t.tensor(w1.clone(), [din, hid], true)
+        let b1id = t.tensor(b1.clone(), [hid], true)
+        let w2id = t.tensor(w2.clone(), [hid, dout], true)
+        let b2id = t.tensor(b2.clone(), [dout], true)
+        let h = t.add_bias(t.matmul(xid, w1id), b1id)
+        let act = t.gelu(h)
+        let logits = t.add_bias(t.matmul(act, w2id), b2id)
+        let loss = t.cross_entropy(logits, targets.clone())
+        if step == 0 { first = t.tensors[loss].data[0] }
+        last = t.tensors[loss].data[0]
+        t.backward(loss)
+        opt.update(mut t, [w1id, b1id, w2id, b2id], 0.01f32)
+        w1 = t.tensors[w1id].data.clone()
+        b1 = t.tensors[b1id].data.clone()
+        w2 = t.tensors[w2id].data.clone()
+        b2 = t.tensors[b2id].data.clone()
+    }
+    assert last < first * 0.5f32
+}

@@ -7,6 +7,12 @@ priv const USAGE: str = "blooduck — CPU JEPA world model in Blood
 usage:
   blooduck init [--model PATH] [--d N] [--layers N] [--k N] [--seed N]
   blooduck train --data FILE [--model PATH] [--steps N] [--batch N] [--seq N] [--lr F] [--seed N] [--holdout-frac F]
+  blooduck stream (--data FILE | --stdin) [--model PATH] [--state PATH] [--resume] [--offset N] [--chunk N] [--seq N] [--batch N] [--lr F] [--lr-min F] [--decay-bytes N] [--max-bytes N] [--checkpoint-every N] [--min-loss F] [--replay-bytes N] [--eval-data FILE] [--eval-tail-frac F] [--eval-every N] [--jepa-aux F] [--sigreg F]
+  blooduck agent --input TEXT [--model PATH] [--memory PATH] [--state PATH] [--plan-steps N]
+              [--learn|--no-learn] [--learn-steps N] [--learn-lr F] [--learn-surprise F]
+              [--learn-trust F] [--learn-probe-max-worsen F] [--learn-answer] [--probe-data FILE]
+  blooduck agent --reset-learn [--model PATH] [--state PATH]   # restore pre-learn checkpoint, learning off
+  blooduck decide --context TEXT (--option A --option B | --options 'A|B|C') [--model PATH] [--memory PATH] [--memory-weight F] [--margin F] [--max-nll F]
   blooduck eval --data FILE [--model PATH]
   blooduck generate [--model PATH] [--prompt TEXT] [-n N] [--temp F] [--seed N]
   blooduck teach --text TEXT [--model PATH] [--memory PATH] [--lr F]
@@ -14,6 +20,7 @@ usage:
   blooduck sleep --data FILE [--model PATH] [--memory PATH] [--steps N]
   blooduck bench [--model PATH]
   blooduck info [--model PATH]
+  blooduck convert --model IN.bin --out OUT.btns   # BDUK1 -> BTNS1 (bloodtensor format)
   blooduck env-train [--steps N] [--seed N] [--no-sigreg]
   blooduck env-plan [--steps N] [--episodes N] [--seed N]
   blooduck experiment NAME [--out FILE] [--seed N]
@@ -225,7 +232,7 @@ priv fn cmd_bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
     let t0 = std.perf.now_ns()
     let n = 2000u64
     for i in 0u64..n {
-        let _logits = m.step((65 + (i % 26)).to_u8(), mut state)
+        let _logits = rt_decode_step(m, (65 + (i % 26)).to_u8(), mut state)
     }
     let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
     out("forward ${fmt_f64(n.to_f64() / secs, 1)} byte/s (${fmt_f64(secs * 1000.0 / n.to_f64(), 3)} ms/byte) d=${m.cfg.d} layers=${m.cfg.layers} params=${m.cfg.param_count()}\n")?
@@ -262,6 +269,17 @@ priv fn cmd_env_plan(args: [str]) needs { std.sys.Stdio } fails { CliError } {
     out("greedy  success=${greedy.successes}/${greedy.episodes} mean_steps=${fmt_f64(greedy.mean_steps, 2)}\n")?
 }
 
+priv fn cmd_convert(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let out_path = flag(args, "--out", "")
+    if out_path.len() == 0 { fail CliError { message: "convert needs --out PATH.btns" } }
+    let loaded = load_or_fail(path)?
+    try { save_checkpoint_btns(out_path, loaded.model)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    out("converted $path -> $out_path (BTNS1, params=${loaded.model.cfg.param_count()}, adam state not carried)\n")?
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "help" }
@@ -269,6 +287,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         match command {
             "init" => cmd_init(args)?,
             "train" => cmd_train(args)?,
+            "stream" => cmd_stream(args)?,
+            "decide" => cmd_decide(args)?,
+            "agent" => cmd_agent(args)?,
             "eval" => cmd_eval(args)?,
             "generate" => cmd_generate(args)?,
             "teach" => cmd_teach(args)?,
@@ -276,6 +297,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             "sleep" => cmd_sleep(args)?,
             "bench" => cmd_bench(args)?,
             "info" => cmd_info(args)?,
+            "convert" => cmd_convert(args)?,
             "env-train" => cmd_env_train(args)?,
             "env-plan" => cmd_env_plan(args)?,
             "experiment" => cmd_experiment(args)?,

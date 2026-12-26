@@ -61,3 +61,84 @@ components. Entirely in Blood 0.0.22. No GitHub push from builder; no Eva/Aram c
   Lpred + lambda SIGReg, lambda=0.1); our lambda sweep is in our own normalization.
   LeWM authors themselves report SIGReg can hurt in simple/low-intrinsic-dim envs
   (Two-Room) — consistent with our gridworld negative result.
+
+## GitHub
+- Phase 1 pushed 2026-12-26 to Mahdikalantari555/Blooduck main, commit 04a236c0ddcc8eb8ff8cdf802b8566a249a7797e (37 files: source, docs, results, data; checkpoint binary and build cache excluded). Future pushes need Mahdi's approval unless he grants standing permission.
+
+## Increment 2026-12-26: stream + decide + GeoMind agent
+- [x] `stream`: bounded-chunk online training (file read_at / stdin), LR decay,
+      surprise gate, reservoir replay (1 batch pre-chunk + 1/8 updates),
+      checkpoint+resume state, explosion rollback, held-out eval guard.
+      ~3.5–4.1k byte/s; shift adaptation 7.84→0.95, retention 3.33 w/ replay
+      vs 4.15 without (still poor absolute retention — honest negative).
+- [x] `decide`: option ranking = −NLL/byte + 1.5×IDF memory evidence,
+      margin/confidence/abstention. Continuation 48/60 (unigram 34/60),
+      taught-fact 33/50 with memory vs 26/50 without; p50 35ms.
+- [x] `agent` (GeoMind prototype): intent routing EN+FA, slot filling,
+      allowlist+schema validation before action, grounded recall w/ source
+      IDs, abstain/clarify, provenance log, persistent state, frozen core.
+      18/18 intent, 12/12 slots, 2/2 abstention, 0 ungrounded, p95 8.7ms;
+      env.plan turn 2.5s (world model trained in-turn; persist before prod).
+- [x] Tests 19/19 (`blood test --release`), `blood check` ok. LOC 4,108 total.
+- Next decisions for Mahdi: GeoMind real tools/schemas + domain data for
+  streaming/teaching; learned router vs grammar; retention lever priority
+  (lower stream LR vs bigger reservoir vs sleep cadence); fact-evidence
+  calibration; persist world model for plan latency; GitHub push approval.
+
+## Increment 2026-12-26: online learning during conversation
+- [x] `agent --learn/--no-learn/--reset-learn`: OFF by default (consent),
+      persisted setting + counters in agent state; ≤4 plastic steps/turn
+      (hard cap 16), surprise gate, lr 0.01, trust cap, anchor leash to
+      `<model>.anchor`, `<model>.prelearn` reset backup, probe-guard
+      rollback (>0.05 nats), weights persist in checkpoint, `"learning"`
+      object in every reply JSON. Local only, no network.
+- [x] Measured (`experiment learn`): weights-only fact NLL 2.590→2.139,
+      decide 4/10→8/10, restart-identical; held-out forgetting +0.061;
+      poisoning flips targeted fact, global damage bounded (+0.045 more,
+      0 rollbacks — cumulative drift is the limitation); +229ms p50/turn.
+- [x] Tests 23/23. Architecture constraint (Mahdi): **NOT transformer-
+      based** — minGRU/recurrent core + JEPA latent centre, no attention;
+      JEPA must train well with little/small-web data (data-efficiency
+      ablation in BabyLM increment). Future daily runs must respect this.
+
+## Increment 2026-12-26: BabyLM bigger model (non-transformer, Blood-native)
+- [x] Constraints recorded: NOT transformer-based (minGRU + JEPA, no
+      attention); JEPA must prove small-data efficiency; zero Python
+      dependency (shell prep `tools/prepare_babylm.sh`, hashes verified).
+- [x] BabyLM-2026-Strict-Small downloaded (HF, MIT, 52MB, gitignored):
+      childes/gutenberg/open_subtitles/simple_wiki/bnc_spoken/switchboard;
+      held-out last-2% per file; 53.3MB interleaved mix.
+- [x] Bigger model d320 L4 k128 = 1,028,544 params,
+      `models/blooduck-babylm.bin` (Phase 1 checkpoint untouched);
+      byte-level retained, BPE trade-off documented.
+- [x] Data-efficiency ablation: CE+JEPA-aux WORSE than CE-only at
+      196K/327K/589K bytes (2.97/2.94/2.88 vs 2.81/3.09/2.78) — honest
+      negative; main run CE-only, `--jepa-aux` available for retest.
+- [x] Main stream: 2,093,056 bytes, 2,048 updates, 1,915s, 1,093 B/s;
+      held-out 5.572→1.967 (Shakespeare model same eval 2.625);
+      resume via `models/babylm.state` offset 2,097,152.
+- [x] Chat samples verbatim in RESULTS: format/words learned, semantics
+      incoherent — not a chatbot yet. Tests 23/23, LOC 4,724.
+- Next: continue BabyLM stream (daily), BPE tokenizer increment,
+      JEPA-aux retest at lower weight/LR, dialogue-format fine-tune.
+
+## Increment 2026-12-26: bloodtensor runtime integration
+- [x] Vendored bloodtensor (kernels/tensor/module + tests) into
+      src/runtime_*.blood; adapter runtime_model.blood (RtTrainer,
+      rt_mlp, rt_decode_step). Blood-native, zero Python, no
+      transformer/attention. Added OP_TANH, fused OP_BD_MINGRU (exact
+      Blooduck layer math), Tape.add_grad, transpose-free matmul
+      backward, multi-buffer pool, offset acc4 matvec.
+- [x] Gates: tape vs hand loss/grads/latent/MLP/decode <1e-4;
+      trajectory identical (3.2097/3.0102); BTNS1 round-trip exact;
+      tests 37/37.
+- [x] Benchmark gate negative: batched tape ~2.5x slower (stream
+      1,548 vs 3,871 B/s). Hybrid shipped: batch>=2 train/stream/
+      sleep = hand BPTT; batch=1 online/teach/learn, JEPA-aux stream
+      (tape predictor + fused SIGReg), decode/decide = runtime.
+      Decode generate 7,108 vs 5,288 B/s; decide 5.2 vs 7.2 ms;
+      hybrid stream 3,880 B/s; binary 761->867KB.
+- [x] BTNS1 convert CLI + load auto-detect; BDUK1 default unchanged;
+      trained checkpoints untouched. No GitHub push (needs Mahdi).
+- Next: parallel backward / batched-kernel work if tape training is
+  to replace hand BPTT; BPE increment; continue BabyLM stream.

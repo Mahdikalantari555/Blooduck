@@ -1,0 +1,56 @@
+namespace blooduck
+
+test "stream lr decays and floors" {
+    let lr0 = stream_lr(0.003f32, 0.0001f32, 0, 1000000)
+    assert lr0 > 0.0029f32 && lr0 < 0.0031f32
+    let lr1 = stream_lr(0.003f32, 0.0001f32, 3000000, 1000000)
+    assert lr1 < lr0 && lr1 > 0.0001f32
+    let lr_floor = stream_lr(0.003f32, 0.0001f32, 100000000000, 1000000)
+    assert lr_floor == 0.0001f32
+    assert stream_lr(0.003f32, 0.0001f32, 999999, 0) == 0.003f32
+}
+
+test "stream chunk trains online, reservoir bounded, surprise gate skips" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let adam = Adam.new(cfg.param_count())
+    // repetitive stream chunk: loss must fall across chunks (weight learning)
+    let chunk: Vec<u8> = []
+    let pat = std.bytes.of_str("the duck learns the stream. ")
+    for _r in 0u64..400 {
+        for i in 0u64..pat.len() { chunk.push(pat[i]) }
+    }
+    let reservoir: Vec<u8> = []
+    let first = stream_train_chunk(mut m, mut adam, chunk, 64, 8, 0.005f32, 0.0f32, 0.0, mut reservoir, 4096)
+    assert !first.rolled_back && first.updates > 0 && first.bytes > 0
+    assert reservoir.len() <= 4096
+    let last = first
+    for _c in 0u64..6 {
+        last = stream_train_chunk(mut m, mut adam, chunk, 64, 8, 0.005f32, 0.0f32, 0.0, mut reservoir, 4096)
+        assert reservoir.len() <= 4096
+    }
+    assert last.loss < first.loss
+    assert last.replay_updates >= 1
+    // surprise gate: min_loss above current loss -> all batches skipped
+    let gated = stream_train_chunk(mut m, mut adam, chunk, 64, 8, 0.005f32, 0.0f32, 100.0, mut reservoir, 4096)
+    assert gated.updates == 0 && gated.skipped > 0
+}
+
+test "stream state round-trips for resume" {
+    provide { std.sys.MemFs } {
+        let st = StreamState.fresh("data/big.txt")
+        st.offset = 123456
+        st.bytes_seen = 100000
+        st.chunks = 7
+        st.loss_ema = 1.625
+        st.lr_scale = 0.5
+        st.save("/stream.state")?
+        let back = StreamState.load("/stream.state")?
+        assert back.source == "data/big.txt"
+        assert back.offset == 123456
+        assert back.bytes_seen == 100000
+        assert back.chunks == 7
+        assert back.loss_ema > 1.62 && back.loss_ema < 1.63
+        assert back.lr_scale > 0.49 && back.lr_scale < 0.51
+    }
+}

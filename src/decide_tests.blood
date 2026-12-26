@@ -1,0 +1,39 @@
+namespace blooduck
+
+test "decide ranks memory-backed option first" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let mem = EpisodicMemory.new(100)
+    let _ = mem.teach("the duck is named blooduck and lives on the cpu")
+    let options: Vec<str> = ["blooduck", "zxqvkj"]
+    let dec = decide(m, mut mem, "the duck is named", options, 2.0, 0.05, 4.5)
+    assert dec.ranked.len() == 2
+    assert dec.ranked[0].option == "blooduck"
+    assert dec.ranked[0].memory_score > 0.0
+    assert dec.margin > 0.0
+}
+
+test "decide abstains on identical options" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let mem = EpisodicMemory.new(100)
+    let options: Vec<str> = ["same", "same"]
+    let dec = decide(m, mut mem, "context", options, 0.5, 0.05, 4.5)
+    assert dec.abstain
+    assert dec.margin < 0.05
+}
+
+test "option nll prefers trained continuation" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let adam = Adam.new(cfg.param_count())
+    let data: Vec<u8> = []
+    let pat = std.bytes.of_str("to be or not to be that is the question. ")
+    for _r in 0u64..300 {
+        for i in 0u64..pat.len() { data.push(pat[i]) }
+    }
+    let _rep = train_steps(mut m, mut adam, data, 42, 60, 8, 64, 0.005f32, 0.0f32)
+    let (good, _t1) = option_nll(m, "to be or not to be", " that is the question.")
+    let (bad, _t2) = option_nll(m, "to be or not to be", " zxqvkj wobble frumious.")
+    assert good < bad
+}

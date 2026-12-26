@@ -1,0 +1,282 @@
+/// Measured evaluations for stream training, decision support, and the
+/// GeoMind agent prototype. Fixed seeds, held-out data, baselines, JSON out.
+namespace blooduck
+
+priv fn lossy(move v: Vec<u8>) -> str {
+    std.bytes.Bytes.from_vec(move v).into_str_lossy()
+}
+
+priv fn percentile(sorted: Vec<f64>, q: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let idx = (q * (sorted.len() - 1).to_f64()).to_u64()
+    sorted[idx]
+}
+
+priv fn sort_f64(mut v: Vec<f64>) {
+    for i in 0u64..v.len() {
+        let best = i
+        for j in (i + 1)..v.len() {
+            if v[j] < v[best] { best = j }
+        }
+        if best != i {
+            let t = v[i]
+            v[i] = v[best]
+            v[best] = t
+        }
+    }
+}
+
+/// Stream experiment: (1) stream Shakespeare train region in 32KB chunks,
+/// held-out tail eval before/after; (2) domain shift to a synthetic Markov
+/// domain, with vs without reservoir replay — adaptation (new domain) and
+/// retention (Shakespeare held-out) measured honestly for both arms.
+priv fn exp_stream(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let data = read_data("data/tinyshakespeare.txt")?
+    let split = data.len() - data.len() / 10
+    let held = data.slice(split, data.len())
+    let loaded = load_or_fail("models/blooduck.bin")?
+    let base = loaded.model
+    let eval_before = eval_loss(base, held, 128, 60)
+
+    // arm A: in-domain stream then shift WITH replay
+    // arm B: shift WITHOUT replay (fresh clone of base, same shift stream)
+    let shift = domain_stream(1, 65536, seed + 999)
+    let shift_held = domain_stream(1, 8192, seed + 31337)
+    let shift_before = eval_loss(base, shift_held, 128, 40)
+
+    let results: Vec<str> = []
+    for arm in 0u64..2 {
+        let m = clone_model(base)
+        let adam = Adam.new(m.cfg.param_count())
+        let reservoir: Vec<u8> = []
+        let replay_cap = if arm == 0 { 32768u64 } else { 0u64 }
+        let t0 = std.perf.now_ns()
+        let bytes = 0u64
+        // in-domain stream: first 128KB of train region, 32KB chunks
+        // (arm B skips this so both arms see the same shift from base;
+        //  arm A additionally shows in-domain streaming + retention)
+        if arm == 0 {
+            let off = 0u64
+            while off < 131072 {
+                let chunk = data.slice(off, off + 32768)
+                let rep = stream_train_chunk(mut m, mut adam, chunk, 128, 8, 0.0005f32, 0.0001f32, 0.0, mut reservoir, replay_cap)
+                bytes += rep.bytes
+                off += 32768
+            }
+        }
+        let eval_mid = eval_loss(m, held, 128, 60)
+        // domain shift stream
+        let off2 = 0u64
+        while off2 < shift.len() {
+            let end = if off2 + 32768 < shift.len() { off2 + 32768 } else { shift.len() }
+            let chunk = shift.slice(off2, end)
+            let rep = stream_train_chunk(mut m, mut adam, chunk, 128, 8, 0.001f32, 0.0001f32, 0.0, mut reservoir, replay_cap)
+            bytes += rep.bytes
+            off2 = end
+        }
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        let eval_after = eval_loss(m, held, 128, 60)
+        let shift_after = eval_loss(m, shift_held, 128, 40)
+        let name = if arm == 0 { "stream_then_shift_with_replay" } else { "shift_no_replay" }
+        results.push("\"$name\":{\"bytes\":$bytes,\"seconds\":${fmt_f64(secs, 2)},\"bytes_per_s\":${fmt_f64(bytes.to_f64() / secs, 0)},\"heldout_mid\":${fmt_f64(eval_mid, 4)},\"heldout_after_shift\":${fmt_f64(eval_after, 4)},\"shift_heldout_after\":${fmt_f64(shift_after, 4)}}")
+    }
+    let json = "{\"experiment\":\"stream\",\"seed\":$seed,\"model_params\":${base.cfg.param_count()},\"heldout_before\":${fmt_f64(eval_before, 4)},\"shift_heldout_before\":${fmt_f64(shift_before, 4)},${std.text.join(results, ",")},\"note\":\"arm A streams 128KB in-domain (lr 0.0005) then 64KB synthetic domain-1 (lr 0.001) with 32KB reservoir replay; arm B streams only the shift from the same base with no replay; held-out = Shakespeare tail never streamed here; shift held-out = fresh domain-1 stream\"}"
+    write_result("stream", json)?
+}
+
+/// Decision benchmark: (1) held-out continuation choice (true next 32 bytes
+/// vs continuation from elsewhere) vs unigram + random; (2) fact choice
+/// after teach, with vs without episodic memory. Latency per decision.
+priv fn exp_decide(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let n_pairs = flag_u64(args, "--pairs", 60)
+    let data = read_data("data/tinyshakespeare.txt")?
+    let split = data.len() - data.len() / 10
+    let train_data = data.slice(0, split)
+    let held = data.slice(split, data.len())
+    let loaded = load_or_fail("models/blooduck.bin")?
+    let m = loaded.model
+
+    // unigram baseline counts
+    let counts = zeros(256)
+    for i in 0u64..train_data.len() { counts[train_data[i].to_u64()] += 1.0f32 }
+
+    let correct = 0u64
+    let uni_correct = 0u64
+    let abstained = 0u64
+    let lat_ms: Vec<f64> = []
+    let mem_empty = EpisodicMemory.new(10)
+    for i in 0u64..n_pairs {
+        let start = i * 1500
+        if start + 96 >= held.len() { break }
+        let context = lossy(held.slice(start, start + 64))
+        let good = lossy(held.slice(start + 64, start + 96))
+        let wrong_start = (start + 5000) % (held.len() - 96)
+        let bad = lossy(held.slice(wrong_start + 64, wrong_start + 96))
+        let options: Vec<str> = if i % 2 == 0 { [good.clone(), bad.clone()] } else { [bad.clone(), good.clone()] }
+        let t0 = std.perf.now_ns()
+        let dec = decide(m, mut mem_empty, context, options, 0.0, 0.05, 4.5)
+        lat_ms.push((std.perf.now_ns() - t0).to_f64() / 1.0e6)
+        if dec.abstain { abstained += 1 }
+        if dec.ranked[0].option == good { correct += 1 }
+        // unigram scorer on the same options
+        let scores = [0.0f64, 0.0f64]
+        for o in 0u64..2 {
+            let ob = std.bytes.of_str(options[o])
+            let s = 0.0f64
+            for j in 0u64..ob.len() {
+                let p = (counts[ob[j].to_u64()].to_f64() + 1.0) / (train_data.len().to_f64() + 256.0)
+                s += std.f64.ln(p)
+            }
+            scores[o] = if ob.len() > 0 { s / ob.len().to_f64() } else { 0.0 }
+        }
+        let uni_pick = if scores[0] > scores[1] { options[0].clone() } else { options[1].clone() }
+        if uni_pick == good { uni_correct += 1 }
+    }
+    sort_f64(mut lat_ms)
+
+    // fact choice after teach, with vs without memory
+    let facts = make_facts(50, seed)
+    let mem = EpisodicMemory.new(20000)
+    for i in 0u64..facts.len() { let _n = mem.teach(fact_view_a(facts[i])) }
+    let colors = COLORS.split(" ")
+    let fact_with = 0u64
+    let fact_without = 0u64
+    for i in 0u64..facts.len() {
+        let wrong = colors[(i + 3) % colors.len()].clone()
+        let wrong2 = if wrong == facts[i].color { colors[(i + 4) % colors.len()].clone() } else { wrong }
+        let options: Vec<str> = if i % 2 == 0 {
+            [facts[i].color.clone(), wrong2.clone()]
+        } else {
+            [wrong2.clone(), facts[i].color.clone()]
+        }
+        let context = "the ${facts[i].name} is"
+        let dec_mem = decide(m, mut mem, context, options.clone(), 1.5, 0.05, 4.5)
+        if dec_mem.ranked[0].option == facts[i].color { fact_with += 1 }
+        let mem2 = EpisodicMemory.new(10)
+        let dec_no = decide(m, mut mem2, context, options, 0.0, 0.05, 4.5)
+        if dec_no.ranked[0].option == facts[i].color { fact_without += 1 }
+    }
+
+    let json = "{\"experiment\":\"decide\",\"seed\":$seed,\"continuation_pairs\":$n_pairs,\"model_correct\":$correct,\"unigram_correct\":$uni_correct,\"random_expected\":${n_pairs / 2},\"abstained\":$abstained,\"latency_ms_p50\":${fmt_f64(percentile(lat_ms, 0.5), 1)},\"latency_ms_p95\":${fmt_f64(percentile(lat_ms, 0.95), 1)},\"fact_pairs\":50,\"fact_correct_with_memory\":$fact_with,\"fact_correct_without_memory\":$fact_without,\"note\":\"continuation = true next 32 held-out bytes vs 32 bytes from elsewhere, 64-byte context; fact = taught color vs wrong color\"}"
+    write_result("decide", json)?
+}
+
+/// Agent benchmark: scripted turns with known intent/tool/slot/abstention.
+/// Measures routing accuracy, slot correctness, abstention correctness on
+/// unanswerable cases, ungrounded-answer rate, p50/p95 latency (plan turns
+/// measured separately because env.plan trains a world model in-turn).
+priv fn exp_agent(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let _seed = flag_u64(args, "--seed", 42)
+    let loaded = load_or_fail("models/blooduck.bin")?
+    let m = loaded.model
+    let mem = EpisodicMemory.new(20000)
+    let state = AgentState.new()
+
+    // (input, expected_intent, expected_status, slot_must_contain)
+    let cases: Vec<(str, str, str, str)> = [
+        ("remember that geomind runs on the cpu", "remember", "ok", "geomind runs"),
+        ("remember that the duck is named blooduck", "remember", "ok", "duck is named"),
+        ("remember that mahdi directs the project", "remember", "ok", "mahdi directs"),
+        ("remember that stream training updates weights online", "remember", "ok", "stream training"),
+        ("what do you know about geomind?", "recall", "ok", "geomind"),
+        ("what do you know about the duck?", "recall", "ok", "duck"),
+        ("recall mahdi", "recall", "ok", "mahdi"),
+        ("what do you know about stream training?", "recall", "ok", "stream"),
+        ("what do you know about zzqqxxyy?", "recall", "abstain", "zzqqxxyy"),
+        ("what do you know about quantum chromodynamics lattice gauge?", "recall", "abstain", "quantum"),
+        ("decide: ship the prototype | ship now | wait a month", "decide", "any", "ship the prototype"),
+        ("decide: the duck is named | blooduck | zxqvkj", "decide", "ok", "duck is named"),
+        ("choose between tea or coffee?", "decide", "any", ""),
+        ("status", "status", "ok", ""),
+        ("help", "help", "clarify", ""),
+        ("blorp zingle frobnicate", "unknown", "clarify", ""),
+        ("remember", "remember", "invalid", ""),
+        ("decide: only one option here", "decide", "invalid", ""),
+    ]
+    let intent_ok = 0u64
+    let status_ok = 0u64
+    let slot_ok = 0u64
+    let slot_cases = 0u64
+    let abstain_cases = 0u64
+    let abstain_ok = 0u64
+    let ungrounded = 0u64
+    let answered = 0u64
+    let lat_ms: Vec<f64> = []
+    for i in 0u64..cases.len() {
+        let (input, want_intent, want_status, slot_part) = cases[i]
+        let t0 = std.perf.now_ns()
+        let reply = agent_turn(mut m, mut mem, mut state, input, 10)
+        lat_ms.push((std.perf.now_ns() - t0).to_f64() / 1.0e6)
+        if reply.intent == want_intent { intent_ok += 1 }
+        if want_status == "any" || reply.status == want_status { status_ok += 1 }
+        if slot_part.len() > 0 {
+            slot_cases += 1
+            if reply.slot_a.contains(slot_part) { slot_ok += 1 }
+        }
+        if want_status == "abstain" {
+            abstain_cases += 1
+            if reply.status == "abstain" { abstain_ok += 1 }
+        }
+        if reply.status == "ok" {
+            answered += 1
+            if !reply.grounded { ungrounded += 1 }
+        }
+    }
+    sort_f64(mut lat_ms)
+
+    // plan turn latency separately (trains world model in-turn)
+    let t0 = std.perf.now_ns()
+    let plan_reply = agent_turn(mut m, mut mem, mut state, "plan: reach the goal", 200)
+    let plan_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+
+    let json = "{\"experiment\":\"agent\",\"cases\":${cases.len()},\"intent_correct\":$intent_ok,\"status_correct\":$status_ok,\"slot_correct\":$slot_ok,\"slot_cases\":$slot_cases,\"abstention_correct\":$abstain_ok,\"abstention_cases\":$abstain_cases,\"answered\":$answered,\"ungrounded\":$ungrounded,\"latency_ms_p50\":${fmt_f64(percentile(lat_ms, 0.5), 2)},\"latency_ms_p95\":${fmt_f64(percentile(lat_ms, 0.95), 2)},\"plan_turn_ms\":${fmt_f64(plan_ms, 0)},\"plan_status\":\"${plan_reply.status}\",\"note\":\"scripted EN turns; router is keyword/slot grammar; plan turn trains 200-step world model in-turn and is excluded from p50/p95\"}"
+    write_result("agent", json)?
+}
+
+/// Data-efficiency ablation under the non-transformer constraint (minGRU
+/// core + JEPA centre, no attention): CE-only streaming vs CE+JEPA-aux
+/// (next-chunk latent InfoNCE + SIGReg) at small BabyLM data budgets,
+/// same bytes seen, same init, held-out = BabyLM tail slice never trained.
+priv fn exp_data_efficiency(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let max_bytes = flag_u64(args, "--max-bytes", 524288)
+    let mix = read_data("data/babylm/babylm-mix.txt")?
+    let held = read_data("data/babylm/babylm-heldout.txt")?
+    let cfg = Config { d: 320, layers: 4, k: 128 }
+    let budgets: Vec<u64> = [131072, 262144, 524288]
+    let arms: Vec<str> = []
+    for arm in 0u64..2 {
+        let m = Model.new(cfg, seed)
+        let adam = Adam.new(cfg.param_count())
+        let predictor = Predictor.new(cfg.k, 0, 128, 4242)
+        let pred_adam = Adam.new(predictor.mlp.params.len())
+        let reservoir: Vec<u8> = []
+        let points: Vec<str> = []
+        let seen = 0u64
+        let t0 = std.perf.now_ns()
+        for bi in 0u64..budgets.len() {
+            if budgets[bi] > max_bytes { break }
+            while seen < budgets[bi] {
+                let chunk = mix.slice(seen, seen + 65536)
+                let lr = stream_lr(0.002f32, 0.0002f32, seen, 1000000)
+                let rep = if arm == 0 {
+                    stream_train_chunk(mut m, mut adam, chunk, 128, 8, lr, 0.0001f32, 0.0, mut reservoir, 0)
+                } else {
+                    stream_train_chunk_jepa(mut m, mut adam, mut predictor, mut pred_adam, chunk, 128, 8, lr, 0.0001f32, 0.1f32, 0.01f32, 1000 + seen)
+                }
+                seen += rep.bytes
+                if rep.rolled_back { break }
+            }
+            let ev = eval_loss(m, held, 128, 60)
+            let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+            points.push("{\"bytes\":$seen,\"heldout\":${fmt_f64(ev, 4)},\"seconds\":${fmt_f64(secs, 1)}}")
+            out("data-efficiency arm=${if arm == 0 { "ce_only" } else { "ce_jepa_aux" }} bytes=$seen heldout=${fmt_f64(ev, 4)} seconds=${fmt_f64(secs, 1)}\n")?
+        }
+        let name = if arm == 0 { "ce_only" } else { "ce_jepa_aux" }
+        arms.push("\"$name\":[${std.text.join(points, ",")}]")
+    }
+    let json = "{\"experiment\":\"data_efficiency\",\"seed\":$seed,\"config\":\"d320_L4_k128_minGRU_no_transformer\",\"params\":${cfg.param_count()},${std.text.join(arms, ",")},\"note\":\"same init/bytes/lr schedule; JEPA arm adds next-chunk latent InfoNCE aux_weight=0.1 + SIGReg 0.01, target stop-grad; heldout = BabyLM last-2%-per-file tail, 60 windows seq128; mix interleaved 64KB blocks\"}"
+    write_result("data_efficiency", json)?
+}

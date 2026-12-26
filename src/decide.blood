@@ -1,0 +1,189 @@
+/// Decision support: rank candidate options for a context by
+///   score = -(mean next-byte NLL of the option under the stream model)
+///           + memory_weight * (best episodic-memory evidence for
+///                              context+option, 0 when memory abstains)
+/// and report the margin, a softmax confidence over scores, per-option
+/// evidence, and ABSTAIN when the margin is too small or every option is
+/// far outside the model's distribution. This is ranking + uncertainty,
+/// not reasoning and not AGI: the model scores plausibility/consistency
+/// with what it has streamed and been taught.
+namespace blooduck
+
+pub struct OptionScore {
+    pub option: str
+    pub nll_per_byte: f64
+    pub total_nll: f64
+    pub memory_score: f64
+    pub memory_text: str
+    pub score: f64
+}
+
+pub struct Decision {
+    pub ranked: Vec<OptionScore>
+    pub margin: f64
+    pub confidence: f64
+    pub abstain: bool
+    pub reason: str
+}
+
+/// Mean/total NLL of `option` bytes given `context`, teacher-forced through
+/// the recurrent state. Context is primed once per option (options are
+/// short; exactness over cleverness).
+pub fn option_nll(m: Model, context: str, option: str) -> (f64, f64) {
+    let cbytes = std.bytes.of_str(context)
+    let obytes = std.bytes.of_str(option)
+    if obytes.len() == 0 { return (0.0, 0.0) }
+    let state = zeros(m.cfg.layers * m.cfg.d)
+    let logits = zeros(256)
+    if cbytes.len() == 0 {
+        logits = rt_decode_step(m, 10u8, mut state)
+    } else {
+        for i in 0u64..cbytes.len() { logits = rt_decode_step(m, cbytes[i], mut state) }
+    }
+    let total = 0.0f64
+    for i in 0u64..obytes.len() {
+        let mx = logits[0]
+        for j in 1u64..256 { if logits[j] > mx { mx = logits[j] } }
+        let sum = 0.0f64
+        for j in 0u64..256 { sum += std.f64.exp((logits[j] - mx).to_f64()) }
+        let logp = (logits[obytes[i].to_u64()] - mx).to_f64() - std.f64.ln(sum)
+        total += -logp
+        logits = rt_decode_step(m, obytes[i], mut state)
+    }
+    (total / obytes.len().to_f64(), total)
+}
+
+/// Rank options. `mem` may be empty; memory evidence uses the existing
+/// abstaining recall (threshold 0.35) on context+option.
+pub fn decide(m: Model, mut mem: EpisodicMemory, context: str, options: Vec<str>, memory_weight: f64, margin_threshold: f64, max_nll: f64) -> Decision {
+    let scored: Vec<OptionScore> = []
+    for i in 0u64..options.len() {
+        let (mean_nll, total_nll) = option_nll(m, context, options[i])
+        // Memory evidence: best episode by context-token overlap, boosted
+        // when the episode literally states this option (taught fact
+        // "the ada is red..."). Topical recall alone ties both options
+        // (both retrieve some fact); overlap+containment separates them.
+        // Below 0.8 the evidence abstains (score 0, no source text).
+        let mem_score = 0.0f64
+        let mem_text = ""
+        let ctx_tokens = context.trim().split(" ")
+        for e in 0u64..mem.items.len() {
+            let ep = mem.items[e].text.clone()
+            // IDF-weighted overlap: rare context tokens (names, ids) count
+            // far more than common ones (the/is), so the episode about the
+            // right entity beats an episode that merely states the option.
+            let overlap = 0.0f64
+            let counted = 0.0f64
+            for t in 0u64..ctx_tokens.len() {
+                if ctx_tokens[t].len() < 2 { continue }
+                let df = 0u64
+                for e2 in 0u64..mem.items.len() {
+                    if mem.items[e2].text.contains(ctx_tokens[t]) { df += 1 }
+                }
+                let w = std.f64.ln(1.0 + mem.items.len().to_f64() / (df.to_f64() + 1.0))
+                counted += w
+                if ep.contains(ctx_tokens[t]) { overlap += w }
+            }
+            let ratio = if counted > 0.0 { overlap / counted } else { 0.0 }
+            let contains = options[i].len() >= 3 && ep.contains(options[i])
+            let ev = ratio + if contains { 0.5 } else { 0.0 }
+            if ev > mem_score {
+                mem_score = ev
+                mem_text = ep
+            }
+        }
+        if mem_score < 0.8 {
+            mem_score = 0.0
+            mem_text = ""
+        }
+        scored.push(OptionScore {
+            option: options[i].clone(),
+            nll_per_byte: mean_nll,
+            total_nll: total_nll,
+            memory_score: mem_score,
+            memory_text: mem_text,
+            score: -mean_nll + memory_weight * mem_score,
+        })
+    }
+    // selection sort, descending score (option counts are small)
+    for i in 0u64..scored.len() {
+        let best = i
+        for j in (i + 1)..scored.len() {
+            if scored[j].score > scored[best].score { best = j }
+        }
+        if best != i {
+            let t = scored[i].clone()
+            scored[i] = scored[best].clone()
+            scored[best] = t
+        }
+    }
+    if scored.len() == 0 {
+        return Decision { ranked: scored, margin: 0.0, confidence: 0.0, abstain: true, reason: "no options given" }
+    }
+    let margin = if scored.len() > 1 { scored[0].score - scored[1].score } else { 1.0 }
+    // softmax confidence over scores (temperature 1 nat)
+    let denom = 0.0f64
+    for i in 0u64..scored.len() {
+        denom += std.f64.exp(scored[i].score - scored[0].score)
+    }
+    let confidence = 1.0 / denom
+    let abstain = false
+    let reason = ""
+    if scored.len() > 1 && margin < margin_threshold {
+        abstain = true
+        reason = "margin ${fmt_f64(margin, 3)} below threshold ${fmt_f64(margin_threshold, 3)}: options too close to call"
+    } else if scored[0].nll_per_byte > max_nll && scored[0].memory_score == 0.0 {
+        abstain = true
+        reason = "best option NLL ${fmt_f64(scored[0].nll_per_byte, 3)}/byte above ${fmt_f64(max_nll, 3)} with no memory evidence: outside what the model knows"
+    }
+    Decision { ranked: scored, margin: margin, confidence: confidence, abstain: abstain, reason: reason }
+}
+
+priv fn collect_options(args: [str]) -> Vec<str> {
+    let options: Vec<str> = []
+    for i in 0u64..args.len() {
+        if args[i] == "--option" && i + 1 < args.len() {
+            options.push(args[i + 1].clone())
+        }
+        if args[i] == "--options" && i + 1 < args.len() {
+            let parts = args[i + 1].split("|")
+            for j in 0u64..parts.len() {
+                if parts[j].len() > 0 { options.push(parts[j].clone()) }
+            }
+        }
+    }
+    options
+}
+
+pub fn cmd_decide(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let context = flag(args, "--context", "")
+    let options = collect_options(args)
+    if options.len() < 2 {
+        fail CliError { message: "decide needs at least two options: --option A --option B (or --options 'A|B|C')" }
+    }
+    let loaded = load_or_fail(path)?
+    let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
+        CheckpointError { .. } => EpisodicMemory.new(20000),
+    }
+    let t0 = std.perf.now_ns()
+    let dec = decide(loaded.model, mut mem, context, options,
+        flag_f64(args, "--memory-weight", 1.5),
+        flag_f64(args, "--margin", 0.05),
+        flag_f64(args, "--max-nll", 4.5))
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    out("context: $context\n")?
+    for i in 0u64..dec.ranked.len() {
+        let r = dec.ranked[i]
+        let evidence = if r.memory_text.len() > 0 {
+            "memory ${fmt_f64(r.memory_score, 3)}: \"${r.memory_text}\""
+        } else { "memory: none" }
+        out("${i + 1}. \"${r.option}\" score=${fmt_f64(r.score, 4)} nll_per_byte=${fmt_f64(r.nll_per_byte, 4)} ppl=${fmt_f64(std.f64.exp(r.nll_per_byte), 2)} $evidence\n")?
+    }
+    if dec.abstain {
+        out("decision: ABSTAIN (${dec.reason}) margin=${fmt_f64(dec.margin, 4)} confidence=${fmt_f64(dec.confidence, 3)} latency_ms=${fmt_f64(ms, 1)}\n")?
+    } else {
+        out("decision: \"${dec.ranked[0].option}\" margin=${fmt_f64(dec.margin, 4)} confidence=${fmt_f64(dec.confidence, 3)} latency_ms=${fmt_f64(ms, 1)}\n")?
+    }
+}

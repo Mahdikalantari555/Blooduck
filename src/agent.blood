@@ -1,0 +1,425 @@
+/// GeoMind agent core (prototype): a light CPU-first agent specialized for
+/// agent work, not free-form generation. Pipeline per turn:
+///   route intent -> fill slots -> validate action against tool allowlist
+///   + schema -> execute bounded tool -> structured JSON with provenance.
+/// Answers are grounded: recall returns verbatim memory with source IDs,
+/// decide ranks with margin/abstention, unknown or unanswerable input gets
+/// a clarifying question instead of a fabricated answer. The neural core is
+/// FROZEN during agent turns by default; with explicit `--learn` consent it
+/// also online-trains on the conversation turn itself (bounded, leashed,
+/// probe-guarded, reversible — see learn.blood). Routing is a transparent
+/// keyword/slot grammar (EN + FA markers) — honest, inspectable, and the
+/// seam where a learned router can later replace it behind the same schema.
+namespace blooduck
+
+pub const AGENT_SCHEMA: str = "geomind.agent.v1"
+pub const TOOL_ALLOWLIST: str = "memory.teach memory.recall decide.rank env.plan core.info none.clarify"
+
+pub struct AgentAction {
+    pub intent: str
+    pub tool: str
+    pub slot_a: str
+    pub slot_b: str
+    pub options: Vec<str>
+    pub confidence: f64
+}
+
+pub struct AgentState {
+    pub turn: u64
+    pub last_intent: str
+    pub taught: u64
+    pub log: Vec<str>
+    /// Persisted conversation-learning consent (default off; --learn /
+    /// --no-learn flip it) + counters for audit.
+    pub learn_enabled: bool
+    pub learn_turns: u64
+    pub learn_rollbacks: u64
+}
+
+pub fn AgentState.new() -> AgentState {
+    AgentState {
+        turn: 0, last_intent: "", taught: 0, log: [],
+        learn_enabled: false, learn_turns: 0, learn_rollbacks: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn source_id(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let h = 1469598103934665603u64
+    for i in 0u64..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    "src-$h"
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Text after the first occurrence of marker ("" if absent).
+priv fn after_marker(text: str, marker: str) -> str {
+    let parts = text.split(marker)
+    if parts.len() < 2 { return "" }
+    let rest: Vec<str> = []
+    for i in 1u64..parts.len() { rest.push(parts[i].clone()) }
+    std.text.join(rest, marker).trim().clone()
+}
+
+priv fn before_marker(text: str, marker: str) -> str {
+    let parts = text.split(marker)
+    if parts.len() == 0 { "" } else { parts[0].trim().clone() }
+}
+
+/// Intent routing + slot filling. Deterministic grammar; confidence reflects
+/// marker strength. Unknown input routes to none.clarify, never a tool.
+pub fn route(input: str) -> AgentAction {
+    let text = input.trim().clone()
+    let low = lower_ascii(text)
+    let none_options: Vec<str> = []
+
+    // decide: "decide: CONTEXT | OPT1 | OPT2" or "choose between A or B"
+    if low.contains("decide") || low.contains("choose between") || low.contains("which is better") || text.contains("انتخاب") {
+        let options: Vec<str> = []
+        let context = ""
+        if text.contains("|") {
+            let body = after_marker(text, ":")
+            let parts = (if body.len() > 0 { body } else { text.clone() }).split("|")
+            if parts.len() >= 3 {
+                context = parts[0].trim().clone()
+                for i in 1u64..parts.len() {
+                    if parts[i].trim().len() > 0 { options.push(parts[i].trim().clone()) }
+                }
+            }
+        }
+        if options.len() < 2 && low.contains("between") {
+            let tail = after_marker(low, "between")
+            let parts = tail.split(" or ")
+            for i in 0u64..parts.len() {
+                let opt = parts[i].trim().replace("?", "").trim().clone()
+                if opt.len() > 0 { options.push(opt) }
+            }
+            context = before_marker(low, "choose between")
+        }
+        return AgentAction { intent: "decide", tool: "decide.rank", slot_a: context, slot_b: "", options: options, confidence: 0.95 }
+    }
+    // remember: "remember that X" / FA markers
+    if low.contains("remember") || text.contains("یادت باشه") || text.contains("به خاطر بسپار") {
+        let fact = after_marker(low, "remember that")
+        let fact2 = if fact.len() > 0 { fact } else { after_marker(low, "remember") }
+        let fact3 = if fact2.len() > 0 { fact2 } else { after_marker(text, "یادت باشه") }
+        let fact4 = if fact3.len() > 0 { fact3 } else { after_marker(text, "به خاطر بسپار") }
+        return AgentAction { intent: "remember", tool: "memory.teach", slot_a: fact4, slot_b: "", options: none_options, confidence: 0.95 }
+    }
+    // recall: "what do you know about X" / "recall X" / FA
+    if low.contains("what do you know") || low.contains("recall") || text.contains("چی میدونی") || text.contains("یادته") {
+        let q = after_marker(low, "about")
+        let q2 = if q.len() > 0 { q } else { after_marker(low, "recall") }
+        let q3 = if q2.len() > 0 { q2 } else { after_marker(text, "درباره") }
+        let query = if q3.len() > 0 { q3.replace("?", "").trim().clone() } else { text.clone() }
+        return AgentAction { intent: "recall", tool: "memory.recall", slot_a: query, slot_b: "", options: none_options, confidence: 0.9 }
+    }
+    // plan: "plan: GOAL" / "make a plan for GOAL" / FA
+    if low.contains("plan") || text.contains("برنامه") {
+        let goal = after_marker(text, ":")
+        let goal2 = if goal.len() > 0 { goal } else { after_marker(low, "plan for") }
+        let goal3 = if goal2.len() > 0 { goal2 } else { after_marker(low, "plan") }
+        return AgentAction { intent: "plan", tool: "env.plan", slot_a: goal3, slot_b: "", options: none_options, confidence: 0.85 }
+    }
+    if low.contains("status") || low.contains("info") || text.contains("وضعیت") {
+        return AgentAction { intent: "status", tool: "core.info", slot_a: "", slot_b: "", options: none_options, confidence: 0.85 }
+    }
+    if low.contains("help") || text.contains("کمک") {
+        return AgentAction { intent: "help", tool: "none.clarify", slot_a: "", slot_b: "", options: none_options, confidence: 0.9 }
+    }
+    AgentAction { intent: "unknown", tool: "none.clarify", slot_a: text, slot_b: "", options: none_options, confidence: 0.3 }
+}
+
+/// Schema + allowlist validation. No action executes unless this passes.
+pub fn validate_action(a: AgentAction) -> (bool, str) {
+    if !TOOL_ALLOWLIST.contains(a.tool) {
+        return (false, "tool ${a.tool} not in allowlist")
+    }
+    if a.tool == "memory.teach" && a.slot_a.len() < 3 {
+        return (false, "memory.teach needs a fact of at least 3 chars")
+    }
+    if a.tool == "memory.recall" && a.slot_a.len() == 0 {
+        return (false, "memory.recall needs a query")
+    }
+    if a.tool == "decide.rank" && a.options.len() < 2 {
+        return (false, "decide.rank needs at least 2 options")
+    }
+    if a.tool == "env.plan" && a.slot_a.len() == 0 {
+        return (false, "env.plan needs a goal")
+    }
+    (true, "")
+}
+
+priv fn json_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+pub struct AgentReply {
+    pub json: str
+    pub intent: str
+    pub tool: str
+    pub status: str
+    pub grounded: bool
+    pub slot_a: str
+    pub learn: LearnReport
+}
+
+/// One bounded agent turn, core frozen (default; no weight updates).
+pub fn agent_turn(mut m: Model, mut mem: EpisodicMemory, mut state: AgentState, input: str, plan_steps: u64) -> AgentReply {
+    let anchor: Vec<f32> = []
+    let probe: Vec<u8> = []
+    agent_turn_learn(mut m, mut mem, mut state, input, plan_steps, LearnConfig.off(), anchor, probe)
+}
+
+/// One bounded agent turn with optional online learning during conversation.
+/// When cfg.enabled, after the grounded action executes, the turn text
+/// (fact slot for remember turns; + answer only if cfg.learn_answer) gets
+/// a bounded, leashed, probe-guarded weight update (learn.blood). The
+/// reply JSON always carries a "learning" object so it is never silent.
+pub fn agent_turn_learn(mut m: Model, mut mem: EpisodicMemory, mut state: AgentState, input: str, plan_steps: u64, cfg: LearnConfig, anchor: [f32], probe: Vec<u8>) -> AgentReply {
+    state.turn += 1
+    let action = route(input)
+    let (valid, why) = validate_action(action)
+    let status = "ok"
+    let answer = ""
+    let sources: Vec<str> = []
+    let clarify = ""
+    let grounded = false
+
+    if !valid {
+        status = "invalid"
+        clarify = "I could not form a valid action ($why). Try: remember that ..., what do you know about ..., decide: context | option1 | option2, plan: goal, status."
+    } else if action.tool == "memory.teach" {
+        let _new = mem.teach(action.slot_a)
+        state.taught += 1
+        answer = "stored in episodic memory: ${action.slot_a}"
+        sources.push(source_id(action.slot_a))
+        grounded = true
+    } else if action.tool == "memory.recall" {
+        let hits = mem.recall(action.slot_a, 3, 0.35f32)
+        if hits.len() == 0 {
+            status = "abstain"
+            clarify = "I have nothing in memory about \"${action.slot_a}\". Teach me with: remember that ..."
+        } else {
+            let lines: Vec<str> = []
+            for i in 0u64..hits.len() {
+                lines.push(hits[i].text.clone())
+                sources.push(source_id(hits[i].text))
+            }
+            answer = std.text.join(lines, " | ")
+            grounded = true
+        }
+    } else if action.tool == "decide.rank" {
+        let dec = decide(m, mut mem, action.slot_a, action.options.clone(), 1.5, 0.05, 4.5)
+        if dec.abstain {
+            status = "abstain"
+            clarify = "Too close or out of distribution to call (${dec.reason}). Give more context or evidence."
+            answer = "abstain: ${dec.reason}"
+        } else {
+            answer = "choose \"${dec.ranked[0].option}\" (margin ${fmt_f64(dec.margin, 3)}, confidence ${fmt_f64(dec.confidence, 3)}, nll/byte ${fmt_f64(dec.ranked[0].nll_per_byte, 3)})"
+            if dec.ranked[0].memory_text.len() > 0 {
+                sources.push(source_id(dec.ranked[0].memory_text))
+            } else {
+                sources.push("src-model-scores")
+            }
+            grounded = true
+        }
+    } else if action.tool == "env.plan" {
+        // latent planner in the gridworld world model; goal text seeds the map
+        let seed = 42u64 + state.turn
+        let wm = WorldModel.new(64, 16, seed)
+        let rep = wm.train(seed, plan_steps, 128, 0.001f32, 0.1f32, false)
+        let world = GridWorld.new(seed + 12345)
+        let oracle = world.bfs_distance(world.agent, world.goal)
+        let steps = 0u64
+        let done = false
+        while steps < 50 && !done {
+            let act = wm.plan_action(world, 10, 48, 3, 1000 + steps)
+            done = world.step(act)
+            steps += 1
+        }
+        answer = "goal \"${action.slot_a}\": latent plan ${if done { "reached" } else { "did not reach" }} gridworld goal in $steps steps (oracle $oracle, world-model pred_loss ${fmt_f64(rep.pred_loss, 5)})"
+        grounded = true
+        sources.push("src-env-plan-$seed")
+    } else if action.tool == "core.info" {
+        answer = "blooduck core d=${m.cfg.d} layers=${m.cfg.layers} params=${m.cfg.param_count()} step=${m.step} memory_items=${mem.items.len()} turn=${state.turn} learn_enabled=${state.learn_enabled} learn_turns=${state.learn_turns} learn_rollbacks=${state.learn_rollbacks}"
+        grounded = true
+        sources.push("src-core-info")
+    } else {
+        status = "clarify"
+        clarify = "I can: remember facts, recall them with sources, decide between options, plan in the world model, or report status. What would you like?"
+    }
+
+    // online learning during conversation (explicit consent only)
+    let learn_rep = LearnReport.none()
+    if cfg.enabled && valid {
+        let train_text = if action.intent == "remember" && action.slot_a.len() > 0 {
+            action.slot_a.clone()
+        } else {
+            input.trim().clone()
+        }
+        let full_text = if cfg.learn_answer && answer.len() > 0 {
+            "$train_text\n$answer"
+        } else {
+            train_text
+        }
+        learn_rep = online_learn_turn(mut m, anchor, full_text, cfg, probe)
+        if learn_rep.updated { state.learn_turns += 1 }
+        if learn_rep.rolled_back { state.learn_rollbacks += 1 }
+    }
+
+    state.last_intent = action.intent.clone()
+    let prov = "turn=${state.turn} intent=${action.intent} tool=${action.tool} valid=$valid status=$status sources=${sources.len()} learn_updated=${learn_rep.updated} learn_rolled_back=${learn_rep.rolled_back}"
+    state.log.push(prov.clone())
+    if state.log.len() > 200 {
+        // bounded provenance log: drop oldest half
+        let kept: Vec<str> = []
+        for i in 100u64..state.log.len() { kept.push(state.log[i].clone()) }
+        state.log = kept
+    }
+
+    let opts_json: Vec<str> = []
+    for i in 0u64..action.options.len() {
+        opts_json.push("\"${json_escape(action.options[i])}\"")
+    }
+    let src_json: Vec<str> = []
+    for i in 0u64..sources.len() {
+        src_json.push("\"${sources[i]}\"")
+    }
+    let learn_json = "{\"enabled\":${cfg.enabled},\"attempted\":${learn_rep.attempted},\"updated\":${learn_rep.updated},\"rolled_back\":${learn_rep.rolled_back},\"steps\":${learn_rep.steps_done},\"loss_before\":${fmt_f64(learn_rep.loss_before, 4)},\"loss_after\":${fmt_f64(learn_rep.loss_after, 4)},\"probe_before\":${fmt_f64(learn_rep.probe_before, 4)},\"probe_after\":${fmt_f64(learn_rep.probe_after, 4)},\"delta_norm\":${fmt_f64(learn_rep.delta_norm, 5)},\"ms\":${fmt_f64(learn_rep.ms, 1)}}"
+    let json = "{\"schema\":\"$AGENT_SCHEMA\",\"turn\":${state.turn},\"intent\":\"${action.intent}\",\"tool\":\"${action.tool}\",\"confidence\":${fmt_f64(action.confidence, 2)},\"valid\":$valid,\"status\":\"$status\",\"answer\":\"${json_escape(answer)}\",\"sources\":[${std.text.join(src_json, ",")}],\"slots\":{\"a\":\"${json_escape(action.slot_a)}\",\"options\":[${std.text.join(opts_json, ",")}]},\"clarifying_question\":\"${json_escape(clarify)}\",\"learning\":$learn_json,\"provenance\":\"${json_escape(prov)}\"}"
+    AgentReply { json: json, intent: action.intent, tool: action.tool, status: status, grounded: grounded, slot_a: action.slot_a, learn: learn_rep }
+}
+
+/// Agent state persistence (turn/taught/last intent + bounded log).
+pub fn AgentState.save(st: AgentState, path: str) needs { std.sys.Fs } fails { CheckpointError } {
+    let s: str = "BDUKAGENT1\nturn=${st.turn}\ntaught=${st.taught}\nlast_intent=${st.last_intent}\nlearn_enabled=${if st.learn_enabled { 1u64 } else { 0u64 }}\nlearn_turns=${st.learn_turns}\nlearn_rollbacks=${st.learn_rollbacks}\n"
+    for i in 0u64..st.log.len() {
+        s.push("log=${st.log[i]}\n")
+    }
+    try { std.sys.write_text(path, s)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write agent state $path" },
+    }
+}
+
+pub fn AgentState.load(path: str) -> AgentState needs { std.sys.Fs } fails { CheckpointError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read agent state $path" },
+        std.Malformed { .. } => fail CheckpointError { message: "agent state is not UTF-8: $path" },
+    }
+    let st = AgentState.new()
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let parts = lines[li].split("=")
+        if parts.len() < 2 { continue }
+        if parts[0] == "turn" { st.turn = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "taught" { st.taught = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "last_intent" { st.last_intent = parts[1].clone() }
+        if parts[0] == "learn_enabled" { st.learn_enabled = parts[1] == "1" }
+        if parts[0] == "learn_turns" { st.learn_turns = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "learn_rollbacks" { st.learn_rollbacks = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "log" {
+            let rest: Vec<str> = []
+            for i in 1u64..parts.len() { rest.push(parts[i].clone()) }
+            st.log.push(std.text.join(rest, "="))
+        }
+    }
+    st
+}
+
+pub fn cmd_agent(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let state_path = flag(args, "--state", "models/agent.state")
+    let anchor_path = flag(args, "--anchor", "$path.anchor")
+    let prelearn_path = flag(args, "--prelearn", "$path.prelearn")
+    let state = try { AgentState.load(state_path)? } catch {
+        CheckpointError { .. } => AgentState.new(),
+    }
+
+    // reset: restore the pre-conversation-learning checkpoint, learning off
+    if has_flag(args, "--reset-learn") {
+        let backup = try { load_checkpoint(prelearn_path)? } catch {
+            CheckpointError { message } => fail CliError { message: "no pre-learn backup at $prelearn_path ($message); nothing to reset" },
+        }
+        save_or_fail(path, backup.model, backup.adam, true)?
+        state.learn_enabled = false
+        try { state.save(state_path)? } catch {
+            CheckpointError { message } => fail CliError { message: message },
+        }
+        out("reset-learn: restored $path from $prelearn_path; conversation learning OFF (learn_turns=${state.learn_turns} learn_rollbacks=${state.learn_rollbacks} kept for audit)\n")?
+        return
+    }
+
+    let input = flag(args, "--input", "")
+    if input.len() == 0 {
+        fail CliError { message: "agent needs --input TEXT (one turn; state persists in --state) or --reset-learn" }
+    }
+    // consent: --learn / --no-learn flip the persisted setting; bare turns
+    // follow whatever was persisted (default off).
+    if has_flag(args, "--learn") { state.learn_enabled = true }
+    if has_flag(args, "--no-learn") { state.learn_enabled = false }
+
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
+        CheckpointError { .. } => EpisodicMemory.new(20000),
+    }
+
+    let cfg = LearnConfig.off()
+    cfg.enabled = state.learn_enabled
+    cfg.steps = learn_bounded_steps(flag_u64(args, "--learn-steps", LEARN_DEFAULT_STEPS))
+    cfg.lr = flag_f32(args, "--learn-lr", LEARN_DEFAULT_LR)
+    cfg.surprise = flag_f64(args, "--learn-surprise", LEARN_DEFAULT_SURPRISE)
+    cfg.trust_frac = flag_f32(args, "--learn-trust", LEARN_DEFAULT_TRUST)
+    cfg.anchor_beta = flag_f32(args, "--learn-anchor-beta", LEARN_DEFAULT_ANCHOR_BETA)
+    cfg.probe_max_worsen = flag_f64(args, "--learn-probe-max-worsen", LEARN_DEFAULT_PROBE_MAX_WORSEN)
+    cfg.learn_answer = has_flag(args, "--learn-answer")
+
+    let anchor: Vec<f32> = []
+    let probe: Vec<u8> = []
+    if cfg.enabled {
+        // first learn turn: snapshot pre-learning model as anchor + reset
+        // backup, so drift is leashed and the whole thing is reversible.
+        let existing_anchor = try { load_checkpoint(anchor_path)? } catch {
+            CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8 }, 0), adam: Adam.new(1), has_adam: false },
+        }
+        if existing_anchor.model.cfg.param_count() == m.cfg.param_count() {
+            anchor = existing_anchor.model.params.clone()
+        } else {
+            anchor = m.params.clone()
+            save_or_fail(anchor_path, m, loaded.adam, true)?
+            save_or_fail(prelearn_path, m, loaded.adam, true)?
+            std.sys.Stdio.eprintln("[learn] first conversation-learning turn: anchor+prelearn backup saved ($anchor_path, $prelearn_path); --reset-learn restores, --no-learn disables")
+        }
+        let probe_path = flag(args, "--probe-data", "data/tinyshakespeare.txt")
+        probe = read_probe_tail(probe_path, 16384)?
+    }
+
+    let t0 = std.perf.now_ns()
+    let reply = agent_turn_learn(mut m, mut mem, mut state, input, flag_u64(args, "--plan-steps", 200), cfg, anchor, probe)
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    if reply.learn.updated {
+        // persist learned weights so learning survives restart
+        save_or_fail(path, m, loaded.adam, true)?
+    }
+    try { mem.save(mem_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    try { state.save(state_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    out("${reply.json}\n")?
+    std.sys.Stdio.eprintln("[agent turn ${state.turn} intent=${reply.intent} tool=${reply.tool} status=${reply.status} learn_enabled=${cfg.enabled} learn_updated=${reply.learn.updated} learn_ms=${fmt_f64(reply.learn.ms, 1)} latency_ms=${fmt_f64(ms, 1)}]")
+}

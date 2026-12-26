@@ -1,0 +1,85 @@
+namespace blooduck
+
+test "learn steps are hard-bounded" {
+    assert learn_bounded_steps(0) == 0
+    assert learn_bounded_steps(4) == 4
+    assert learn_bounded_steps(1000000) == LEARN_MAX_STEPS
+    // even with a huge request, a turn never exceeds the cap
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let anchor = m.params.clone()
+    let lc = LearnConfig.off()
+    lc.enabled = true
+    lc.steps = 1000000
+    lc.surprise = 0.0
+    let probe: Vec<u8> = []
+    let rep = online_learn_turn(mut m, anchor, "the zorblat is crimson and the quindle is violet", lc, probe)
+    assert rep.attempted
+    assert rep.steps_done <= LEARN_MAX_STEPS
+}
+
+test "learn off by default and surprise gate skips" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let before = m.params.clone()
+    let anchor = m.params.clone()
+    let probe: Vec<u8> = []
+    let rep = online_learn_turn(mut m, anchor, "the zorblat is crimson", LearnConfig.off(), probe)
+    assert !rep.attempted && !rep.updated
+    for i in 0u64..m.params.len() { assert m.params[i] == before[i] }
+    // surprise gate: threshold above any loss -> attempted, no update
+    let lc = LearnConfig.off()
+    lc.enabled = true
+    lc.surprise = 100.0
+    let rep2 = online_learn_turn(mut m, anchor, "the zorblat is crimson", lc, probe)
+    assert rep2.attempted && !rep2.updated && rep2.steps_done == 0
+    for i in 0u64..m.params.len() { assert m.params[i] == before[i] }
+}
+
+test "learn probe guard rolls back damaging turn" {
+    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let m = Model.new(cfg, 42)
+    let before = m.params.clone()
+    let anchor = m.params.clone()
+    // probe = repeated plain text; max_worsen negative forces the guard
+    // to trigger on any update, proving rollback restores params exactly
+    let probe_text = "the quick brown fox jumps over the lazy dog and runs to the river bank. "
+    let probe = std.bytes.of_str("$probe_text$probe_text$probe_text$probe_text")
+    let lc = LearnConfig.off()
+    lc.enabled = true
+    lc.surprise = 0.0
+    lc.probe_max_worsen = -1.0
+    let rep = online_learn_turn(mut m, anchor, "zxqvkj wobble frobnicate qqqq zzzz", lc, probe)
+    assert rep.attempted && rep.rolled_back && !rep.updated
+    assert rep.probe_before >= 0.0
+    for i in 0u64..m.params.len() { assert m.params[i] == before[i] }
+}
+
+test "learn persists across restart and state round-trips" {
+    provide { std.sys.MemFs } {
+        let cfg = Config { d: 32, layers: 2, k: 16 }
+        let m = Model.new(cfg, 42)
+        let anchor = m.params.clone()
+        let mem = EpisodicMemory.new(100)
+        let state = AgentState.new()
+        state.learn_enabled = true
+        let lc = LearnConfig.off()
+        lc.enabled = true
+        lc.surprise = 0.0
+        let probe: Vec<u8> = []
+        let reply = agent_turn_learn(mut m, mut mem, mut state,
+            "remember that the zorblat is crimson", 10, lc, anchor, probe)
+        assert reply.learn.updated
+        assert state.learn_turns == 1
+        assert reply.json.contains("\"learning\"")
+        // checkpoint save + reload = restart; learned params survive
+        let adam = Adam.new(cfg.param_count())
+        save_checkpoint("/learn.bin", m, adam, true)?
+        let back = load_checkpoint("/learn.bin")?
+        for i in 0u64..m.params.len() { assert back.model.params[i] == m.params[i] }
+        // agent state (consent + counters) round-trips
+        state.save("/agent.state")?
+        let st = AgentState.load("/agent.state")?
+        assert st.learn_enabled && st.learn_turns == 1 && st.learn_rollbacks == 0
+    }
+}

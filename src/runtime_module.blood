@@ -1,0 +1,216 @@
+/// Vendored from ~/workspace/bloodtensor (2026-12-26), Blood-native, no Python.
+/// Namespace folded into blooduck; colliding symbols prefixed bt_/Bt.
+/// Persistent Module: parameters, state buffers, tape arena and optimizer
+/// state live across steps. This replaces the prototype pattern of cloning
+/// every parameter into a fresh Tape per step (~400 KB/step of copies for
+/// the MLP bench) with: begin_step() truncates the tape to the persistent
+/// mark (recycling activation buffers into the pool) and zeroes param
+/// grads; the step builds its graph above the mark; step_adam/step_sgd
+/// backward + update in place. Parameter ids are stable for the module's
+/// lifetime, which is also what checkpointing and Blooduck integration
+/// need. Blood-native only: no Python anywhere in build/train/inference.
+namespace blooduck
+
+pub struct Module {
+    pub tape: Tape
+    pub params: Vec<u64>
+    pub mark: u64
+    pub opt: BtAdam
+    pub finalized: bool
+}
+
+pub fn Module.new() -> Module {
+    Module { tape: Tape.new(), params: [], mark: 0, opt: BtAdam.new(0), finalized: false }
+}
+
+/// Register a persistent parameter. Must be called before finalize();
+/// data is moved in and never cloned again.
+pub fn Module.param(mut m: Module, move data: Vec<f32>, move shape: Vec<u64>) -> u64 {
+    let id = m.tape.tensor(data, shape, true)
+    m.params.push(id)
+    m.mark = m.tape.mark()
+    id
+}
+
+pub fn Module.randn_param(mut m: Module, move shape: Vec<u64>, scale: f32, seed: u64) -> u64 {
+    let id = m.tape.randn(shape, scale, seed)
+    m.params.push(id)
+    m.mark = m.tape.mark()
+    id
+}
+
+/// Register a persistent non-parameter buffer (input slot, recurrent
+/// state). Overwrite it per step with set_buffer; it survives reset.
+pub fn Module.buffer(mut m: Module, move data: Vec<f32>, move shape: Vec<u64>, requires_grad: bool) -> u64 {
+    let id = m.tape.tensor(data, shape, requires_grad)
+    m.mark = m.tape.mark()
+    id
+}
+
+/// Freeze the parameter set and size the optimizer state. After this,
+/// begin_step/step_* are the only sanctioned mutations of structure.
+pub fn Module.finalize(mut m: Module) {
+    let total = 0u64
+    for ii in 0u64..m.params.len() { total += m.tape.tensors[m.params[ii]].data.len() }
+    m.opt = BtAdam.new(total)
+    m.finalized = true
+}
+
+pub fn Module.set_buffer(mut m: Module, id: u64, data: [f32]) {
+    m.tape.set_data(id, data)
+}
+
+/// Start a step: drop last step's graph (buffers recycled), zero grads.
+/// Parameter data and optimizer state persist untouched.
+pub fn Module.begin_step(mut m: Module) {
+    m.tape.reset(m.mark)
+    m.tape.zero_grad(m.params)
+}
+
+/// Backward from loss + BtAdam update in place. Grads are zeroed by the
+/// next begin_step, matching PyTorch's zero_grad(set_to_none=False)
+/// rhythm without the dispatcher.
+pub fn Module.step_adam(mut m: Module, loss: u64, lr: f32) {
+    m.tape.backward(loss)
+    m.opt.update(mut m.tape, m.params, lr)
+}
+
+pub fn Module.step_sgd(mut m: Module, loss: u64, lr: f32) {
+    m.tape.backward(loss)
+    sgd_step(mut m.tape, m.params, lr)
+}
+
+pub fn Module.param_count(m: Module) -> u64 {
+    let total = 0u64
+    for ii in 0u64..m.params.len() { total += m.tape.tensors[m.params[ii]].data.len() }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint format BTNS1 (Blood-native; caller owns file IO so the
+// runtime keeps its no-filesystem capability surface):
+//   magic "BTNS" | u8 version=1 | u32le n_tensors
+//   per tensor: u16le name_len | name bytes | u8 ndim | ndim*u32le dims
+//               | u64le numel | numel * f32le (raw bits)
+//   u32le CRC-32 (IEEE) over all preceding bytes
+// Blooduck adoption: same layout can carry its named weights; BDUK1
+// conversion is a rename + reshape table, documented in README. Load
+// validates magic/version/CRC/count/shapes/numel BEFORE mutating any
+// parameter, so a corrupt checkpoint cannot half-apply.
+// ---------------------------------------------------------------------------
+
+priv fn bt_crc32(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0u64..data.len() {
+        crc ^= data[i].to_u32()
+        for _b in 0u64..8 {
+            crc = if crc & 1u32 != 0u32 { (crc >> 1) ^ 0xEDB88320u32 } else { crc >> 1 }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn push_u16le(mut out: Vec<u8>, x: u64) {
+    out.push((x & 0xFFu64).to_u8())
+    out.push(((x >> 8) & 0xFFu64).to_u8())
+}
+
+priv fn push_u32le(mut out: Vec<u8>, x: u64) {
+    for s in 0u64..4 { out.push(((x >> (s * 8)) & 0xFFu64).to_u8()) }
+}
+
+priv fn push_u64le(mut out: Vec<u8>, x: u64) {
+    for s in 0u64..8 { out.push(((x >> (s * 8)) & 0xFFu64).to_u8()) }
+}
+
+priv fn read_u16le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+priv fn read_u32le(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for s in 0u64..4 { v |= data[at + s].to_u64() << (s * 8) }
+    v
+}
+
+priv fn read_u64le(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for s in 0u64..8 { v |= data[at + s].to_u64() << (s * 8) }
+    v
+}
+
+/// Serialize parameters (in registration order) under the given names.
+/// names.len() must equal params.len().
+pub fn Module.checkpoint_bytes(m: Module, names: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x42u8) // B
+    out.push(0x54u8) // T
+    out.push(0x4Eu8) // N
+    out.push(0x53u8) // S
+    out.push(1u8)
+    push_u32le(mut out, m.params.len())
+    for ii in 0u64..m.params.len() {
+        let id = m.params[ii]
+        let name = names[ii]
+        push_u16le(mut out, name.len())
+        let nb = std.bytes.of_str(name)
+        for i in 0u64..nb.len() { out.push(nb[i]) }
+        let shape = m.tape.tensors[id].shape.clone()
+        out.push(shape.len().to_u8())
+        for s in 0u64..shape.len() { push_u32le(mut out, shape[s]) }
+        push_u64le(mut out, m.tape.tensors[id].data.len())
+        for i in 0u64..m.tape.tensors[id].data.len() {
+            push_u32le(mut out, std.f32.to_bits(m.tape.tensors[id].data[i]).to_u64())
+        }
+    }
+    let crc = bt_crc32(out)
+    push_u32le(mut out, crc.to_u64())
+    out
+}
+
+/// Load a BTNS1 checkpoint into this module's parameters (registration
+/// order; names are checked for count only, shapes must match exactly).
+/// Returns false without mutating anything on any validation failure.
+pub fn Module.load_checkpoint(mut m: Module, data: [u8]) -> bool {
+    if data.len() < 13 { return false }
+    if data[0] != 0x42u8 || data[1] != 0x54u8 || data[2] != 0x4Eu8 || data[3] != 0x53u8 { return false }
+    if data[4] != 1u8 { return false }
+    let stored_crc = read_u32le(data, data.len() - 4)
+    if bt_crc32(data[0..data.len() - 4]).to_u64() != stored_crc { return false }
+    let count = read_u32le(data, 5)
+    if count != m.params.len() { return false }
+    // Pass 1: validate structure and shapes, record payload offsets.
+    let offsets: Vec<u64> = []
+    let at = 9u64
+    for ii in 0u64..count {
+        if at + 2 > data.len() - 4 { return false }
+        let name_len = read_u16le(data, at)
+        at += 2 + name_len
+        if at + 1 > data.len() - 4 { return false }
+        let ndim = data[at].to_u64()
+        at += 1
+        let id = m.params[ii]
+        if ndim != m.tape.tensors[id].shape.len() { return false }
+        if at + ndim * 4 + 8 > data.len() - 4 { return false }
+        for s in 0u64..ndim {
+            if read_u32le(data, at + s * 4) != m.tape.tensors[id].shape[s] { return false }
+        }
+        at += ndim * 4
+        let numel_ = read_u64le(data, at)
+        at += 8
+        if numel_ != m.tape.tensors[id].data.len() { return false }
+        if at + numel_ * 4 > data.len() - 4 { return false }
+        offsets.push(at)
+        at += numel_ * 4
+    }
+    if at != data.len() - 4 { return false }
+    // Pass 2: apply.
+    for ii in 0u64..count {
+        let id = m.params[ii]
+        let base = offsets[ii]
+        for i in 0u64..m.tape.tensors[id].data.len() {
+            m.tape.tensors[id].data[i] = std.f32.from_bits(read_u32le(data, base + i * 4).to_u32())
+        }
+    }
+    true
+}

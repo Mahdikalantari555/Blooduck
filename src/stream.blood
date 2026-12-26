@@ -1,0 +1,554 @@
+/// Streaming / online training: consume a byte stream in bounded chunks,
+/// update weights online (Adam on sequential windows, each byte seen once
+/// per pass), decay LR with bytes seen, rehearse a bounded reservoir of past
+/// bytes against forgetting, checkpoint + resume from a state file, and roll
+/// back a chunk whose loss explodes. Memory is bounded by
+/// chunk + reservoir + eval slice + model/Adam — the dataset is never loaded
+/// whole, so a stream larger than RAM is handled in principle and in code:
+/// file input is read with Fs.read_at into a reused chunk buffer, stdin with
+/// Stdio.read_in.
+namespace blooduck
+
+@derive(Copy)
+pub struct StreamReport {
+    pub loss: f64
+    pub bytes: u64
+    pub updates: u64
+    pub skipped: u64
+    pub replay_updates: u64
+    pub rolled_back: bool
+}
+
+/// Stream LR schedule: inverse-square-root decay in bytes seen, floored.
+/// lr(bytes) = max(lr_min, lr0 / sqrt(1 + bytes/decay_bytes)).
+pub fn stream_lr(lr0: f32, lr_min: f32, bytes_seen: u64, decay_bytes: u64) -> f32 {
+    if decay_bytes == 0 { return lr0 }
+    let scaled = lr0 / std.f32.sqrt(1.0f32 + bytes_seen.to_f32() / decay_bytes.to_f32())
+    if scaled < lr_min { lr_min } else { scaled }
+}
+
+priv fn is_bad_loss(x: f64) -> bool {
+    // NaN (x != x) or explosion well past any sane byte CE (~ln 256 = 5.55
+    // at init; trained models sit near 1.5-3.5 even off-domain).
+    x != x || x > 25.0 || x < 0.0
+}
+
+/// One rehearsal batch from the reservoir at half LR, deterministic stride
+/// sampling rotated by `rot`. Returns true if loss exploded.
+priv fn replay_batch(mut m: Model, mut adam: Adam, mut rt: RtTrainer, reservoir: Vec<u8>, seq: u64, batch: u64, lr: f32, wd: f32, rot: u64, mut grads: Vec<f32>) -> bool {
+    let span = reservoir.len() - seq - 1
+    let inputs: Vec<u8> = []
+    let targets: Vec<u8> = []
+    for b in 0u64..batch {
+        let start = ((b + rot) * span / batch) % span
+        for i in 0u64..seq {
+            inputs.push(reservoir[start + i])
+            targets.push(reservoir[start + i + 1])
+        }
+    }
+    if batch >= 2 {
+        // hand BPTT per benchmark gate (tape ~2.5x slower batched)
+        for i in 0u64..grads.len() { grads[i] = 0.0f32 }
+        let total = 0.0f64
+        for b in 0u64..batch {
+            let ins = inputs.slice(b * seq, (b + 1) * seq)
+            let tgs = targets.slice(b * seq, (b + 1) * seq)
+            let cache = m.forward(ins, tgs, [])
+            if is_bad_loss(cache.loss) { return true }
+            total += cache.loss
+            m.backward(cache, ins, tgs, [], [], mut grads)
+        }
+        let inv = 1.0f32 / batch.to_f32()
+        for i in 0u64..grads.len() { grads[i] *= inv }
+        let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+        adam.update(mut m.params, grads, 0, grads.len(), lr * 0.5f32, wd)
+        m.step += 1
+        return false
+    }
+    rt.refresh(m)
+    let (loss, _z) = rt.loss_grads(inputs, targets, batch, seq, true, mut grads, false, [], 1.0f32)
+    if is_bad_loss(loss) { return true }
+    let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+    adam.update(mut m.params, grads, 0, grads.len(), lr * 0.5f32, wd)
+    m.step += 1
+    false
+}
+
+/// Train on one bounded chunk. Windows are sequential and non-overlapping
+/// (online, single pass); `batch` windows accumulate into one Adam update.
+/// Batches whose mean loss is below `min_loss` are skipped (surprise gate:
+/// already-predictable data does not move the weights; 0 disables).
+/// Rehearsal batches are drawn from `reservoir` (past bytes only,
+/// deterministic stride sampling) at half LR — one before the chunk and
+/// one per 8 online updates; afterwards the
+/// reservoir keeps the most recent `replay_cap` bytes. If any batch loss
+/// explodes, the whole chunk (params + Adam + step) is rolled back.
+pub fn stream_train_chunk(mut m: Model, mut adam: Adam, chunk: Vec<u8>, seq: u64, batch: u64, lr: f32, wd: f32, min_loss: f64, mut reservoir: Vec<u8>, replay_cap: u64) -> StreamReport {
+    let snapshot_params = m.params.clone()
+    let snapshot_m = adam.m.clone()
+    let snapshot_v = adam.v.clone()
+    let snapshot_adam_step = adam.step
+    let snapshot_step = m.step
+    let grads = zeros(m.cfg.param_count())
+    let rt = RtTrainer.new(m)
+    let updates = 0u64
+    let skipped = 0u64
+    let replay_updates = 0u64
+    let loss_sum = 0.0f64
+    let loss_windows = 0u64
+    let exploded = false
+
+    // rehearsal from past bytes (retention): one batch before the chunk
+    // and one per 8 online updates (~11% extra compute). A single batch
+    // per 32KB chunk measured too weak to protect retention under shift.
+    if replay_cap > 0 && reservoir.len() > seq + 1 && batch > 0 {
+        if replay_batch(mut m, mut adam, mut rt, reservoir, seq, batch, lr, wd, 0, mut grads) {
+            exploded = true
+        } else {
+            replay_updates += 1
+        }
+    }
+
+    // online pass over the chunk
+    let start = 0u64
+    while !exploded && start + seq + 1 <= chunk.len() {
+        let inputs: Vec<u8> = []
+        let targets: Vec<u8> = []
+        let used = 0u64
+        while used < batch && start + seq + 1 <= chunk.len() {
+            for i in 0u64..seq {
+                inputs.push(chunk[start + i])
+                targets.push(chunk[start + i + 1])
+            }
+            used += 1
+            start += seq
+        }
+        if used == 0 { break }
+        let mean_loss = if used >= 2 {
+            // hand BPTT per benchmark gate (tape ~2.5x slower batched;
+            // identical loss trajectory verified)
+            for i in 0u64..grads.len() { grads[i] = 0.0f32 }
+            let total = 0.0f64
+            for b in 0u64..used {
+                let ins = inputs.slice(b * seq, (b + 1) * seq)
+                let tgs = targets.slice(b * seq, (b + 1) * seq)
+                let cache = m.forward(ins, tgs, [])
+                total += cache.loss
+                m.backward(cache, ins, tgs, [], [], mut grads)
+            }
+            let inv = 1.0f32 / used.to_f32()
+            for i in 0u64..grads.len() { grads[i] *= inv }
+            total / used.to_f64()
+        } else {
+            rt.refresh(m)
+            let (l, _z) = rt.loss_grads(inputs, targets, used, seq, true, mut grads, false, [], 1.0f32)
+            l
+        }
+        if is_bad_loss(mean_loss) { exploded = true }
+        loss_sum += mean_loss * used.to_f64()
+        loss_windows += used
+        if exploded { break }
+        if mean_loss < min_loss {
+            skipped += 1
+            continue
+        }
+        let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+        adam.update(mut m.params, grads, 0, grads.len(), lr, wd)
+        m.step += 1
+        updates += 1
+        if replay_cap > 0 && reservoir.len() > seq + 1 && updates % 8 == 0 {
+            if replay_batch(mut m, mut adam, mut rt, reservoir, seq, batch, lr, wd, updates, mut grads) {
+                exploded = true
+                break
+            }
+            replay_updates += 1
+        }
+    }
+
+    if exploded {
+        m.params = snapshot_params
+        adam.m = snapshot_m
+        adam.v = snapshot_v
+        adam.step = snapshot_adam_step
+        m.step = snapshot_step
+        return StreamReport {
+            loss: if loss_windows > 0 { loss_sum / loss_windows.to_f64() } else { 0.0 },
+            bytes: 0, updates: 0, skipped: skipped,
+            replay_updates: 0, rolled_back: true,
+        }
+    }
+
+    // reservoir keeps the most recent replay_cap bytes (bounded)
+    if replay_cap > 0 {
+        for i in 0u64..chunk.len() { reservoir.push(chunk[i]) }
+        if reservoir.len() > replay_cap {
+            let drop = reservoir.len() - replay_cap
+            for i in 0u64..replay_cap { reservoir[i] = reservoir[i + drop] }
+            reservoir.truncate(replay_cap)
+        }
+    }
+
+    StreamReport {
+        loss: if loss_windows > 0 { loss_sum / loss_windows.to_f64() } else { 0.0 },
+        bytes: loss_windows * seq,
+        updates: updates,
+        skipped: skipped,
+        replay_updates: replay_updates,
+        rolled_back: false,
+    }
+}
+
+/// Resume state persisted next to the checkpoint. Plain text key=value.
+pub struct StreamState {
+    pub source: str
+    pub offset: u64
+    pub bytes_seen: u64
+    pub chunks: u64
+    pub loss_ema: f64
+    pub lr_scale: f64
+}
+
+pub fn StreamState.fresh(source: str) -> StreamState {
+    StreamState { source: source.clone(), offset: 0, bytes_seen: 0, chunks: 0, loss_ema: 0.0, lr_scale: 1.0 }
+}
+
+pub fn StreamState.save(st: StreamState, path: str) needs { std.sys.Fs } fails { CheckpointError } {
+    let s = "BDUKSTREAM1\nsource=${st.source}\noffset=${st.offset}\nbytes_seen=${st.bytes_seen}\nchunks=${st.chunks}\nloss_ema=${fmt_f64(st.loss_ema, 6)}\nlr_scale=${fmt_f64(st.lr_scale, 6)}\n"
+    try { std.sys.write_text(path, s)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write stream state $path" },
+    }
+}
+
+pub fn StreamState.load(path: str) -> StreamState needs { std.sys.Fs } fails { CheckpointError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read stream state $path" },
+        std.Malformed { .. } => fail CheckpointError { message: "stream state is not UTF-8: $path" },
+    }
+    let st = StreamState.fresh("")
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let parts = lines[li].split("=")
+        if parts.len() < 2 { continue }
+        if parts[0] == "source" { st.source = parts[1].clone() }
+        if parts[0] == "offset" { st.offset = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "bytes_seen" { st.bytes_seen = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "chunks" { st.chunks = std.num.parse_u64(parts[1]) ?? 0 }
+        if parts[0] == "loss_ema" { st.loss_ema = std.num.parse_f64(parts[1]) ?? 0.0 }
+        if parts[0] == "lr_scale" { st.lr_scale = std.num.parse_f64(parts[1]) ?? 1.0 }
+    }
+    st
+}
+
+/// Read a bounded slice of a file (for held-out eval) without loading it whole.
+priv fn read_slice(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot open $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let _n = try { std.sys.Fs.read_at(fd, offset, len, mut buf)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot read $path at $offset" },
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot open $path" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot stat $path" },
+    }
+}
+
+pub fn cmd_stream(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck.bin")
+    let state_path = flag(args, "--state", "models/stream.state")
+    let use_stdin = has_flag(args, "--stdin")
+    let data_path = flag(args, "--data", "")
+    if !use_stdin && data_path.len() == 0 {
+        fail CliError { message: "stream needs --data FILE or --stdin" }
+    }
+    let source = if use_stdin { "stdin" } else { data_path.clone() }
+    let chunk_size = flag_u64(args, "--chunk", 65536)
+    let seq = flag_u64(args, "--seq", 128)
+    let batch = flag_u64(args, "--batch", 8)
+    let lr0 = flag_f32(args, "--lr", 0.001f32)
+    let lr_min = flag_f32(args, "--lr-min", 0.0001f32)
+    let decay_bytes = flag_u64(args, "--decay-bytes", 1000000)
+    let max_bytes = flag_u64(args, "--max-bytes", 0)
+    let checkpoint_every = flag_u64(args, "--checkpoint-every", 4)
+    let min_loss = flag_f64(args, "--min-loss", 0.0)
+    let replay_cap = flag_u64(args, "--replay-bytes", 32768)
+    let jepa_aux = flag_f32(args, "--jepa-aux", 0.0f32)
+    let sigreg_w = flag_f32(args, "--sigreg", 0.0f32)
+    let eval_path = flag(args, "--eval-data", "")
+    let eval_tail_frac = flag_f64(args, "--eval-tail-frac", 0.1)
+    let eval_every = flag_u64(args, "--eval-every", 4)
+    if chunk_size < seq + 1 { fail CliError { message: "--chunk must exceed --seq" } }
+
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let adam = loaded.adam
+
+    // resume state: explicit --offset wins; --resume continues where the
+    // state file left off (wrapping to 0 at EOF for files).
+    let st = StreamState.fresh(source.clone())
+    if has_flag(args, "--resume") {
+        let prior = try { StreamState.load(state_path)? } catch {
+            CheckpointError { .. } => StreamState.fresh(source.clone()),
+        }
+        st.offset = prior.offset
+        st.bytes_seen = prior.bytes_seen
+        st.chunks = prior.chunks
+        st.loss_ema = prior.loss_ema
+        st.lr_scale = prior.lr_scale
+    }
+    let explicit_offset = flag(args, "--offset", "")
+    if explicit_offset.len() > 0 {
+        st.offset = std.num.parse_u64(explicit_offset) ?? 0
+    }
+    let total_size = if use_stdin { 0u64 } else { file_size(data_path)? }
+    if !use_stdin && st.offset >= total_size && total_size > 0 {
+        out("stream resume offset ${st.offset} at/past EOF ($total_size); wrapping to 0\n")?
+        st.offset = 0
+    }
+
+    // bounded held-out slice (tail of eval file), never trained on here
+    let held: Vec<u8> = []
+    if eval_path.len() > 0 {
+        let esize = file_size(eval_path)?
+        let tail = (esize.to_f64() * eval_tail_frac).to_u64()
+        let take = if tail < 65536 { tail } else { 65536 }
+        held = read_slice(eval_path, esize - take, take)?
+    }
+    let eval_before = if held.len() > seq + 1 { eval_loss(m, held, seq, 60) } else { -1.0 }
+    let best_eval = eval_before
+    let best_params = m.params.clone()
+
+    out("stream source=$source model=$path params=${m.cfg.param_count()} start_offset=${st.offset} bytes_seen=${st.bytes_seen} chunk=$chunk_size seq=$seq batch=$batch lr0=$lr0 eval_before=${fmt_f64(eval_before, 4)}\n")?
+
+    let reservoir: Vec<u8> = []
+    let predictor = Predictor.new(m.cfg.k, 0, 128, 4242)
+    let pred_adam = Adam.new(predictor.mlp.params.len())
+    let buf = std.bytes.Bytes.with_capacity(chunk_size)
+    // Fd is linear; for stdin open /dev/null as a placeholder never read.
+    let fd = try { std.sys.Fs.open(if use_stdin { "/dev/null" } else { data_path }, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail CliError { message: "cannot open $source" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let run_bytes = 0u64
+    let consumed = 0u64
+    let run_updates = 0u64
+    let run_skipped = 0u64
+    let rollbacks = 0u64
+    let t0 = std.perf.now_ns()
+    let done = false
+    while !done {
+        if max_bytes > 0 && consumed >= max_bytes { break }
+        let want = if max_bytes > 0 && max_bytes - consumed < chunk_size {
+            max_bytes - consumed
+        } else { chunk_size }
+        buf.clear()
+        let got = if use_stdin {
+            // read_in appends what stdin offers; top up toward `want`
+            let n = 0u64
+            while buf.len() < want {
+                let r = try { std.sys.Stdio.read_in(mut buf)? } catch {
+                    std.sys.IoError { .. } => fail CliError { message: "cannot read stdin" },
+                }
+                if r == 0 { break }
+                n += r
+            }
+            if buf.len() > want { buf.truncate(want) }
+            buf.len()
+        } else {
+            try { std.sys.Fs.read_at(fd, st.offset, want, mut buf)? } catch {
+                std.sys.IoError { .. } => fail CliError { message: "cannot read $data_path at ${st.offset}" },
+            }
+        }
+        if got == 0 { break }
+        let take = if got > want { want } else { got }
+        consumed += take
+        let chunk: Vec<u8> = []
+        for i in 0u64..take { chunk.push(buf.byte(i)) }
+        let lr = (stream_lr(lr0, lr_min, st.bytes_seen, decay_bytes).to_f64() * st.lr_scale).to_f32()
+        let rep = if jepa_aux > 0.0f32 {
+            stream_train_chunk_jepa(mut m, mut adam, mut predictor, mut pred_adam, chunk, seq, batch, lr, 0.0001f32, jepa_aux, sigreg_w, 1000 + st.chunks)
+        } else {
+            stream_train_chunk(mut m, mut adam, chunk, seq, batch, lr, 0.0001f32, min_loss, mut reservoir, replay_cap)
+        }
+        st.offset += take
+        st.chunks += 1
+        if rep.rolled_back {
+            rollbacks += 1
+            st.lr_scale *= 0.5
+            out("chunk ${st.chunks} ROLLED BACK (loss explosion ${fmt_f64(rep.loss, 4)}); lr_scale now ${fmt_f64(st.lr_scale, 4)}\n")?
+        } else {
+            st.bytes_seen += rep.bytes
+            run_bytes += rep.bytes
+            run_updates += rep.updates
+            run_skipped += rep.skipped
+            if rep.bytes > 0 {
+                st.loss_ema = if st.loss_ema == 0.0 { rep.loss } else { 0.9 * st.loss_ema + 0.1 * rep.loss }
+            }
+        }
+        let elapsed = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        let rate = if elapsed > 0.0 { run_bytes.to_f64() / elapsed } else { 0.0 }
+        out("chunk ${st.chunks} offset=${st.offset} loss=${fmt_f64(rep.loss, 4)} ema=${fmt_f64(st.loss_ema, 4)} lr=${fmt_f64(lr.to_f64(), 6)} updates=${rep.updates} skipped=${rep.skipped} replay=${rep.replay_updates} bytes_per_s=${fmt_f64(rate, 0)}\n")?
+
+        // periodic held-out guard: roll back to best snapshot if eval blows up
+        if held.len() > seq + 1 && eval_every > 0 && st.chunks % eval_every == 0 {
+            let ev = eval_loss(m, held, seq, 60)
+            out("  eval heldout=${fmt_f64(ev, 4)} best=${fmt_f64(best_eval, 4)}\n")?
+            if ev > best_eval + 0.5 {
+                m.params = best_params.clone()
+                st.lr_scale *= 0.5
+                rollbacks += 1
+                out("  EVAL ROLLBACK to best snapshot; lr_scale now ${fmt_f64(st.lr_scale, 4)}\n")?
+            } else if ev < best_eval {
+                best_eval = ev
+                best_params = m.params.clone()
+            }
+        }
+        if checkpoint_every > 0 && st.chunks % checkpoint_every == 0 {
+            save_or_fail(path, m, adam, true)?
+            try { st.save(state_path)? } catch {
+                CheckpointError { message } => fail CliError { message: message },
+            }
+        }
+        if take < want { done = true }
+    }
+    save_or_fail(path, m, adam, true)?
+    try { st.save(state_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let eval_after = if held.len() > seq + 1 { eval_loss(m, held, seq, 200) } else { -1.0 }
+    out("stream done source=$source run_bytes=$run_bytes total_bytes_seen=${st.bytes_seen} chunks=${st.chunks} updates=$run_updates skipped=$run_skipped rollbacks=$rollbacks seconds=${fmt_f64(secs, 2)} bytes_per_s=${fmt_f64(if secs > 0.0 { run_bytes.to_f64() / secs } else { 0.0 }, 0)} loss_ema=${fmt_f64(st.loss_ema, 4)} eval_before=${fmt_f64(eval_before, 4)} eval_after=${fmt_f64(eval_after, 4)} next_offset=${st.offset} saved=$path state=$state_path\n")?
+}
+
+/// JEPA-aux stream chunk (non-transformer constraint: minGRU core + JEPA
+/// latent prediction centre, no attention anywhere). Each step takes
+/// `batch` adjacent window pairs (context, next): byte CE on both windows
+/// (same bytes/compute as CE-only streaming) PLUS an auxiliary JEPA loss:
+/// residual predictor maps context chunk-latent -> next chunk-latent,
+/// trained with InfoNCE (target latent stop-gradient: no gradient into the
+/// target encoder path) and optional SIGReg anti-collapse on context
+/// latents. Aux gradient flows into the encoder via Tape.add_grad on the latent,
+/// scaled by aux_weight. Predictor is auxiliary-only (not checkpointed
+/// with the model; re-initialized per stream run).
+pub fn stream_train_chunk_jepa(mut m: Model, mut adam: Adam, mut predictor: Predictor, mut pred_adam: Adam, chunk: Vec<u8>, seq: u64, batch: u64, lr: f32, wd: f32, aux_weight: f32, sigreg_weight: f32, seed: u64) -> StreamReport {
+    // bloodtensor runtime path: encoder CE+latent on the tape, predictor
+    // MLP on the tape, fused SIGReg kernel. SIGReg normalization differs
+    // from the old hand-rolled SigReg (sum over 16 dirs x 17 nodes vs
+    // weighted mean over slices); dz is rescaled by 1/(dirs*8) to keep
+    // aux magnitude comparable — documented, JEPA-aux was a measured
+    // negative at this scale either way.
+    let snapshot_params = m.params.clone()
+    let snapshot_m = adam.m.clone()
+    let snapshot_v = adam.v.clone()
+    let snapshot_adam_step = adam.step
+    let snapshot_step = m.step
+    let k = m.cfg.k
+    let grads = zeros(m.cfg.param_count())
+    let updates = 0u64
+    let loss_sum = 0.0f64
+    let loss_windows = 0u64
+    let jepa_sum = 0.0f64
+    let jepa_steps = 0u64
+    let exploded = false
+    let dirs = 16u64
+    let rt = RtTrainer.new(m)
+    let start = 0u64
+    while !exploded && start + batch * 2 * seq + 1 <= chunk.len() {
+        let ins_ctx: Vec<u8> = []
+        let tgs_ctx: Vec<u8> = []
+        let ins_next: Vec<u8> = []
+        let tgs_next: Vec<u8> = []
+        for b in 0u64..batch {
+            let cs = start + b * 2 * seq
+            for i in 0u64..seq {
+                ins_ctx.push(chunk[cs + i])
+                tgs_ctx.push(chunk[cs + i + 1])
+                ins_next.push(chunk[cs + seq + i])
+                tgs_next.push(chunk[cs + seq + i + 1])
+            }
+        }
+        rt.refresh(m)
+        // forward-only passes to get latents + losses
+        let (loss_ctx, z_ctx) = rt.loss_grads(ins_ctx.clone(), tgs_ctx.clone(), batch, seq, false, mut grads, false, [], 1.0f32)
+        let (loss_next, z_next) = rt.loss_grads(ins_next.clone(), tgs_next.clone(), batch, seq, false, mut grads, false, [], 1.0f32)
+        if is_bad_loss(loss_ctx) || is_bad_loss(loss_next) { exploded = true; break }
+        loss_sum += (loss_ctx + loss_next) * batch.to_f64()
+        loss_windows += 2 * batch
+        // residual predictor on tape: z_pred = z_ctx + MLP(z_ctx)
+        let (delta, _dx0, _g0) = rt_mlp(predictor.mlp, move z_ctx.clone(), batch, [])
+        let z_pred = zeros(batch * k)
+        for i in 0u64..batch * k { z_pred[i] = z_ctx[i] + delta[i] }
+        let dz_pred = zeros(batch * k)
+        let dz_target = zeros(batch * k)
+        let iloss = infonce_loss_grad(z_pred, z_next, batch, k, 0.1f32, mut dz_pred, mut dz_target)
+        jepa_sum += iloss
+        jepa_steps += 1
+        for i in 0u64..batch * k { dz_pred[i] *= aux_weight }
+        let (_d2, dz_mlp, pred_grads) = rt_mlp(predictor.mlp, move z_ctx.clone(), batch, move dz_pred.clone())
+        let dz_ctx = zeros(batch * k)
+        for i in 0u64..batch * k { dz_ctx[i] = dz_pred[i] + dz_mlp[i] }
+        if sigreg_weight > 0.0f32 {
+            let rng = std.rand.seeded(seed + updates)
+            let proj = zeros(dirs * k)
+            for dd in 0u64..dirs {
+                let anorm = 0.0f32
+                for i in 0u64..k {
+                    proj[dd * k + i] = rng.normal_f32()
+                    anorm += proj[dd * k + i] * proj[dd * k + i]
+                }
+                anorm = std.f32.sqrt(anorm)
+                if anorm > 0.0f32 {
+                    for i in 0u64..k { proj[dd * k + i] /= anorm }
+                }
+            }
+            let ws = SigregWs.new(batch, k, dirs, proj)
+            let dz_sig = zeros(batch * k)
+            let _sl = sigreg_fused(z_ctx, proj, mut ws, mut dz_sig)
+            let scale = sigreg_weight / (dirs.to_f32() * 8.0f32)
+            for i in 0u64..batch * k { dz_ctx[i] += dz_sig[i] * scale }
+        }
+        // encoder grads: CE both windows (ce_scale 0.5 = old /(2*batch)
+        // after per-batch mean) + aux latent grad on context only,
+        // pre-scaled by 1/(2*batch) to match the old accumulation.
+        let inv2b = 1.0f32 / (2 * batch).to_f32()
+        for i in 0u64..batch * k { dz_ctx[i] *= inv2b }
+        let (_l1, _za) = rt.loss_grads(ins_ctx, tgs_ctx, batch, seq, true, mut grads, false, dz_ctx, 0.5f32)
+        let (_l2, _zb) = rt.loss_grads(ins_next, tgs_next, batch, seq, true, mut grads, true, [], 0.5f32)
+        let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+        adam.update(mut m.params, grads, 0, grads.len(), lr, wd)
+        let _pn = grad_clip(mut pred_grads, 0, pred_grads.len(), 5.0f32)
+        pred_adam.update(mut predictor.mlp.params, pred_grads, 0, pred_grads.len(), lr, 0.0f32)
+        m.step += 1
+        updates += 1
+        start += batch * 2 * seq
+    }
+    if exploded {
+        m.params = snapshot_params
+        adam.m = snapshot_m
+        adam.v = snapshot_v
+        adam.step = snapshot_adam_step
+        m.step = snapshot_step
+        return StreamReport {
+            loss: if loss_windows > 0 { loss_sum / loss_windows.to_f64() } else { 0.0 },
+            bytes: 0, updates: 0, skipped: 0,
+            replay_updates: 0, rolled_back: true,
+        }
+    }
+    StreamReport {
+        loss: if loss_windows > 0 { loss_sum / loss_windows.to_f64() } else { 0.0 },
+        bytes: loss_windows * seq,
+        updates: updates,
+        skipped: 0,
+        replay_updates: 0,
+        rolled_back: false,
+    }
+}

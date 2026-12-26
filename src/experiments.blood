@@ -280,7 +280,12 @@ pub fn cmd_experiment(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { C
         "memory-facts" => exp_memory_facts(args)?,
         "hierarchy" => exp_hierarchy(args)?,
         "vl-head" => exp_vl_head(args)?,
-        _ => fail CliError { message: "unknown experiment $name (baselines|continual|jepa-views|sigreg-env|planning|memory-facts|hierarchy|vl-head)" },
+        "stream" => exp_stream(args)?,
+        "decide" => exp_decide(args)?,
+        "agent" => exp_agent(args)?,
+        "learn" => exp_learn(args)?,
+        "data-efficiency" => exp_data_efficiency(args)?,
+        _ => fail CliError { message: "unknown experiment $name (baselines|continual|jepa-views|sigreg-env|planning|memory-facts|hierarchy|vl-head|stream|decide|agent|learn|data-efficiency)" },
     }
 }
 

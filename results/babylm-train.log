@@ -1,0 +1,38 @@
+stream source=data/babylm/babylm-mix.txt model=models/blooduck-babylm.bin params=1028544 start_offset=0 bytes_seen=0 chunk=65536 seq=128 batch=8 lr0=0.0015 eval_before=5.5460
+chunk 1 offset=65536 loss=2.5926 ema=2.5926 lr=0.001500 updates=64 skipped=0 replay=0 bytes_per_s=1247
+chunk 2 offset=131072 loss=2.6876 ema=2.6021 lr=0.001476 updates=64 skipped=0 replay=9 bytes_per_s=1168
+chunk 3 offset=196608 loss=2.2149 ema=2.5634 lr=0.001453 updates=64 skipped=0 replay=9 bytes_per_s=1141
+chunk 4 offset=262144 loss=2.1940 ema=2.5264 lr=0.001431 updates=64 skipped=0 replay=9 bytes_per_s=1127
+chunk 5 offset=327680 loss=1.8311 ema=2.4569 lr=0.001411 updates=64 skipped=0 replay=9 bytes_per_s=1119
+chunk 6 offset=393216 loss=1.6714 ema=2.3784 lr=0.001391 updates=64 skipped=0 replay=9 bytes_per_s=1116
+chunk 7 offset=458752 loss=1.5101 ema=2.2915 lr=0.001371 updates=64 skipped=0 replay=9 bytes_per_s=1113
+chunk 8 offset=524288 loss=2.3372 ema=2.2961 lr=0.001353 updates=64 skipped=0 replay=9 bytes_per_s=1111
+  eval heldout=1.9859 best=5.5460
+chunk 9 offset=589824 loss=2.0374 ema=2.2702 lr=0.001335 updates=64 skipped=0 replay=9 bytes_per_s=1099
+chunk 10 offset=655360 loss=2.2333 ema=2.2665 lr=0.001318 updates=64 skipped=0 replay=9 bytes_per_s=1100
+chunk 11 offset=720896 loss=1.7462 ema=2.2145 lr=0.001302 updates=64 skipped=0 replay=9 bytes_per_s=1099
+chunk 12 offset=786432 loss=1.5731 ema=2.1504 lr=0.001286 updates=64 skipped=0 replay=9 bytes_per_s=1100
+chunk 13 offset=851968 loss=1.6036 ema=2.0957 lr=0.001271 updates=64 skipped=0 replay=9 bytes_per_s=1100
+chunk 14 offset=917504 loss=1.9777 ema=2.0839 lr=0.001256 updates=64 skipped=0 replay=9 bytes_per_s=1100
+chunk 15 offset=983040 loss=1.8371 ema=2.0592 lr=0.001242 updates=64 skipped=0 replay=9 bytes_per_s=1100
+chunk 16 offset=1048576 loss=2.0395 ema=2.0572 lr=0.001229 updates=64 skipped=0 replay=9 bytes_per_s=1100
+  eval heldout=1.7684 best=1.9859
+chunk 17 offset=1114112 loss=1.5535 ema=2.0069 lr=0.001215 updates=64 skipped=0 replay=9 bytes_per_s=1095
+chunk 18 offset=1179648 loss=1.5235 ema=1.9585 lr=0.001203 updates=64 skipped=0 replay=9 bytes_per_s=1095
+chunk 19 offset=1245184 loss=1.7752 ema=1.9402 lr=0.001190 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 20 offset=1310720 loss=1.7717 ema=1.9234 lr=0.001178 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 21 offset=1376256 loss=1.9458 ema=1.9256 lr=0.001166 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 22 offset=1441792 loss=1.5094 ema=1.8840 lr=0.001155 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 23 offset=1507328 loss=1.3353 ema=1.8291 lr=0.001144 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 24 offset=1572864 loss=1.6223 ema=1.8084 lr=0.001133 updates=64 skipped=0 replay=9 bytes_per_s=1096
+  eval heldout=1.7628 best=1.7684
+chunk 25 offset=1638400 loss=1.6994 ema=1.7975 lr=0.001123 updates=64 skipped=0 replay=9 bytes_per_s=1093
+chunk 26 offset=1703936 loss=1.9481 ema=1.8126 lr=0.001113 updates=64 skipped=0 replay=9 bytes_per_s=1094
+chunk 27 offset=1769472 loss=1.4337 ema=1.7747 lr=0.001103 updates=64 skipped=0 replay=9 bytes_per_s=1094
+chunk 28 offset=1835008 loss=1.3480 ema=1.7320 lr=0.001093 updates=64 skipped=0 replay=9 bytes_per_s=1095
+chunk 29 offset=1900544 loss=1.7492 ema=1.7337 lr=0.001084 updates=64 skipped=0 replay=9 bytes_per_s=1095
+chunk 30 offset=1966080 loss=1.9721 ema=1.7576 lr=0.001075 updates=64 skipped=0 replay=9 bytes_per_s=1095
+chunk 31 offset=2031616 loss=1.8451 ema=1.7663 lr=0.001066 updates=64 skipped=0 replay=9 bytes_per_s=1096
+chunk 32 offset=2097152 loss=1.3190 ema=1.7216 lr=0.001057 updates=64 skipped=0 replay=9 bytes_per_s=1096
+  eval heldout=1.7085 best=1.7628
+stream done source=data/babylm/babylm-mix.txt run_bytes=2093056 total_bytes_seen=2093056 chunks=32 updates=2048 skipped=0 rollbacks=0 seconds=1914.74 bytes_per_s=1093 loss_ema=1.7216 eval_before=5.5460 eval_after=1.7270 next_offset=2097152 saved=models/blooduck-babylm.bin state=models/babylm.state
