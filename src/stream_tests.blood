@@ -11,7 +11,7 @@ test "stream lr decays and floors" {
 }
 
 test "stream chunk trains online, reservoir bounded, surprise gate skips" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let adam = Adam.new(cfg.param_count())
     // repetitive stream chunk: loss must fall across chunks (weight learning)

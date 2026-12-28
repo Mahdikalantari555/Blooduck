@@ -1,0 +1,4 @@
+stream-bpe source=data/babylm/babylm-mix.txt model=/tmp/bpe-ce.bin params=1521856 vocab=2048 start_offset=0 bytes_seen=0 chunk=262144 seq=128 batch=8 lr0=0.002 jepa_aux=0.0 eval_before_nats_byte=2.2809 eval_nats_tok=7.7689 bytes_per_tok=3.406
+chunk 1 offset=262144 loss_tok=6.8803 ema=6.8803 lr=0.001881 updates=83 bytes_per_s=2410 tokens_per_s=781
+chunk 2 offset=524288 loss_tok=6.8864 ema=6.8809 lr=0.001780 updates=160 bytes_per_s=2341 tokens_per_s=732
+stream-bpe done run_bytes=524288 total_bytes_seen=524288 run_tokens=163840 updates=160 rollbacks=0 seconds=224.32 bytes_per_s=2337 tokens_per_s=730 loss_ema_tok=6.8809 eval_before_nats_byte=2.2809 eval_after_nats_byte=1.9327 eval_after_nats_tok=6.5829 bytes_per_tok=3.406 next_offset=524288 saved=/tmp/bpe-ce.bin state=/tmp/bpe-ce.state

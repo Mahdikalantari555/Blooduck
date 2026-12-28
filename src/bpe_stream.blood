@@ -1,0 +1,474 @@
+/// BPE-model paths: stream training on token windows (hand BPTT, batch>=2
+/// gate), held-out eval in nats/byte, generation and decide over tokens.
+/// Byte model paths are untouched; a BPE checkpoint (vocab>256, tied head)
+/// is used only through these commands. JEPA-aux (InfoNCE latent
+/// prediction + optional SIGReg) is available at low weight for retest;
+/// it hurt at every small byte-data budget tried, so default is off.
+namespace blooduck
+
+priv fn load_bpe_or_fail(path: str) -> Bpe needs { std.sys.Fs } fails { CliError } {
+    try { Bpe.load(path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+}
+
+/// Guard: BPE commands need a checkpoint whose vocab matches the merges;
+/// a byte (vocab=256) checkpoint here would silently score garbage.
+pub fn require_bpe_vocab(m: Model, bpe: Bpe, cmd: str) fails { CliError } {
+    if m.cfg.vocab != bpe.vocab() {
+        fail CliError { message: "$cmd needs a BPE checkpoint matching the merges: model vocab=${m.cfg.vocab} bpe vocab=${bpe.vocab()} (byte models use the non-bpe commands)" }
+    }
+}
+
+/// Held-out eval: encode once, non-overlapping token windows.
+/// Returns (nats_per_byte, nats_per_token, bytes_per_token).
+pub fn eval_loss_bpe(m: Model, mut enc: BpeEncoder, data: [u8], seq: u64, max_windows: u64) -> (f64, f64, f64) {
+    let toks = enc.encode(data)
+    let lens = enc.bpe.token_lens()
+    if toks.len() < seq + 1 { return (0.0, 0.0, 0.0) }
+    let total_nll = 0.0f64
+    let total_tok = 0u64
+    let total_bytes = 0u64
+    let n = 0u64
+    let start = 0u64
+    while start + seq + 1 <= toks.len() && n < max_windows {
+        let inputs = toks.slice(start, start + seq)
+        let targets = toks.slice(start + 1, start + seq + 1)
+        let cache = m.forward_tok(inputs, targets, [])
+        total_nll += cache.loss * seq.to_f64()
+        total_tok += seq
+        for i in 0u64..seq { total_bytes += lens[targets[i]] }
+        n += 1
+        start += seq
+    }
+    if total_tok == 0 { return (0.0, 0.0, 0.0) }
+    (total_nll / total_bytes.to_f64(), total_nll / total_tok.to_f64(), total_bytes.to_f64() / total_tok.to_f64())
+}
+
+pub fn cmd_bpe_train(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let data_path = flag(args, "--data", "data/babylm/babylm-mix.txt")
+    let out_path = flag(args, "--out", "models/bpe2048.txt")
+    let vocab = flag_u64(args, "--vocab", 2048)
+    let sample = flag_u64(args, "--sample-bytes", 1048576)
+    let size = file_size(data_path)?
+    let take = if sample < size { sample } else { size }
+    let data = read_slice(data_path, 0, take)?
+    let t0 = std.perf.now_ns()
+    let bpe = Bpe.train(data, vocab)
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    try { bpe.save(out_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    let enc = BpeEncoder.new(bpe)
+    let toks = enc.encode(data)
+    out("bpe-train data=$data_path sample_bytes=$take vocab=${bpe.vocab()} merges=${bpe.merges_a.len()} seconds=${fmt_f64(secs, 2)} sample_tokens=${toks.len()} bytes_per_token=${fmt_f64(take.to_f64() / toks.len().to_f64(), 3)} saved=$out_path\n")?
+}
+
+struct BpeBatchResult {
+    loss: f64
+    exploded: bool
+}
+
+/// One Adam update on `batch` sequential token windows starting at token
+/// offset `start` in `toks` (windows are seq tokens, stride seq), plus
+/// optional JEPA-aux latent prediction to the following window.
+priv fn bpe_batch_update(mut m: Model, mut adam: Adam, mut predictor: Predictor, mut pred_adam: Adam, toks: Vec<u64>, start: u64, seq: u64, batch: u64, lr: f32, jepa_aux: f32, sigreg_w: f32, seed: u64) -> BpeBatchResult {
+    let grads = zeros(m.cfg.param_count())
+    let caches: Vec<Cache> = []
+    let total = 0.0f64
+    for b in 0u64..batch {
+        let s = start + b * seq
+        let inputs = toks.slice(s, s + seq)
+        let targets = toks.slice(s + 1, s + seq + 1)
+        let cache = m.forward_tok(inputs, targets, [])
+        if cache.loss != cache.loss || cache.loss > 25.0 {
+            return BpeBatchResult { loss: cache.loss, exploded: true }
+        }
+        total += cache.loss
+        caches.push(cache)
+    }
+    // JEPA-aux: dz per window (batch x k), scaled into dh_extra below
+    let k = m.cfg.k
+    let dz_ctx = zeros(batch * k)
+    if jepa_aux > 0.0f32 {
+        let z_ctx = zeros(batch * k)
+        let z_next = zeros(batch * k)
+        for b in 0u64..batch {
+            m.chunk_latent(caches[b], mut z_ctx, b * k)
+            let s = start + b * seq + seq
+            if s + seq + 1 <= toks.len() {
+                let ncache = m.forward_tok(toks.slice(s, s + seq), toks.slice(s + 1, s + seq + 1), [])
+                m.chunk_latent(ncache, mut z_next, b * k)
+            } else {
+                for i in 0u64..k { z_next[b * k + i] = z_ctx[b * k + i] }
+            }
+        }
+        let z_pred = zeros(batch * k)
+        let pred_caches: Vec<PredCache> = []
+        for b in 0u64..batch {
+            let (pred, pc) = predictor.forward(z_ctx.slice(b * k, (b + 1) * k), [])
+            for i in 0u64..k { z_pred[b * k + i] = pred[i] }
+            pred_caches.push(pc)
+        }
+        let dz_pred = zeros(batch * k)
+        let dz_tgt = zeros(batch * k)
+        let _iloss = infonce_loss_grad(z_pred, z_next, batch, k, 0.1f32, mut dz_pred, mut dz_tgt)
+        let pred_grads = zeros(predictor.mlp.params.len())
+        for b in 0u64..batch {
+            let dout = zeros(k)
+            for i in 0u64..k { dout[i] = dz_pred[b * k + i] * jepa_aux }
+            let (dz, _da) = predictor.backward(pred_caches[b], dout, mut pred_grads)
+            for i in 0u64..k { dz_ctx[b * k + i] = dz[i] }
+        }
+        if sigreg_w > 0.0f32 {
+            let sr = SigReg.new(16)
+            let _sl = sr.loss_grad(z_ctx, batch, k, seed, sigreg_w, mut dz_ctx)
+        }
+        let _pn = grad_clip(mut pred_grads, 0, pred_grads.len(), 5.0f32)
+        pred_adam.update(mut predictor.mlp.params, pred_grads, 0, pred_grads.len(), lr, 0.0f32)
+    }
+    for b in 0u64..batch {
+        let s = start + b * seq
+        let inputs = toks.slice(s, s + seq)
+        let targets = toks.slice(s + 1, s + seq + 1)
+        let dh_extra: Vec<f32> = []
+        if jepa_aux > 0.0f32 {
+            let dz_row = zeros(k)
+            let inv_b = 1.0f32 / batch.to_f32()
+            for i in 0u64..k { dz_row[i] = dz_ctx[b * k + i] * inv_b }
+            dh_extra = m.chunk_latent_bwd(caches[b], dz_row, 0, mut grads)
+        }
+        m.backward_tok(caches[b], inputs, targets, [], dh_extra, mut grads)
+    }
+    let inv = 1.0f32 / batch.to_f32()
+    for i in 0u64..grads.len() { grads[i] *= inv }
+    let _n = grad_clip(mut grads, 0, grads.len(), 1.0f32)
+    adam.update(mut m.params, grads, 0, grads.len(), lr, 0.0001f32)
+    m.step += 1
+    BpeBatchResult { loss: total / batch.to_f64(), exploded: false }
+}
+
+pub fn cmd_stream_bpe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck-bpe.bin")
+    let bpe_path = flag(args, "--bpe", "models/bpe2048.txt")
+    let state_path = flag(args, "--state", "models/bpe.state")
+    let data_path = flag(args, "--data", "")
+    if data_path.len() == 0 { fail CliError { message: "stream-bpe needs --data FILE" } }
+    let chunk_size = flag_u64(args, "--chunk", 262144)
+    let seq = flag_u64(args, "--seq", 128)
+    let batch = flag_u64(args, "--batch", 8)
+    let lr0 = flag_f32(args, "--lr", 0.0015f32)
+    let lr_min = flag_f32(args, "--lr-min", 0.0001f32)
+    let decay_bytes = flag_u64(args, "--decay-bytes", 1000000)
+    let max_bytes = flag_u64(args, "--max-bytes", 0)
+    let checkpoint_every = flag_u64(args, "--checkpoint-every", 2)
+    let replay_cap = flag_u64(args, "--replay-tokens", 32768)
+    let jepa_aux = flag_f32(args, "--jepa-aux", 0.0f32)
+    let sigreg_w = flag_f32(args, "--sigreg", 0.0f32)
+    let eval_path = flag(args, "--eval-data", "")
+    let eval_bytes = flag_u64(args, "--eval-bytes", 262144)
+    let eval_windows = flag_u64(args, "--eval-windows", 500)
+
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let adam = loaded.adam
+    let bpe = load_bpe_or_fail(bpe_path)?
+    require_bpe_vocab(m, bpe, "stream-bpe")?
+    let enc = BpeEncoder.new(bpe)
+    let st = StreamState.fresh(data_path.clone())
+    if has_flag(args, "--resume") {
+        let prior = try { StreamState.load(state_path)? } catch {
+            CheckpointError { .. } => StreamState.fresh(data_path.clone()),
+        }
+        st.offset = prior.offset
+        st.bytes_seen = prior.bytes_seen
+        st.chunks = prior.chunks
+        st.loss_ema = prior.loss_ema
+        st.lr_scale = prior.lr_scale
+    }
+    let explicit_offset = flag(args, "--offset", "")
+    if explicit_offset.len() > 0 { st.offset = std.num.parse_u64(explicit_offset) ?? 0 }
+    let total_size = file_size(data_path)?
+    if st.offset >= total_size && total_size > 0 {
+        out("stream-bpe resume offset ${st.offset} at/past EOF ($total_size); wrapping to 0\n")?
+        st.offset = 0
+    }
+    let held: Vec<u8> = []
+    if eval_path.len() > 0 {
+        let esize = file_size(eval_path)?
+        let take = if eval_bytes < esize { eval_bytes } else { esize }
+        held = read_slice(eval_path, 0, take)?
+    }
+    let eval_before: (f64, f64, f64) = if held.len() > 0 { eval_loss_bpe(m, mut enc, held, seq, eval_windows) } else { (0.0, 0.0, 0.0) }
+    out("stream-bpe source=$data_path model=$path params=${m.cfg.param_count()} vocab=${m.cfg.vocab} start_offset=${st.offset} bytes_seen=${st.bytes_seen} chunk=$chunk_size seq=$seq batch=$batch lr0=$lr0 jepa_aux=$jepa_aux eval_before_nats_byte=${fmt_f64(eval_before.0, 4)} eval_nats_tok=${fmt_f64(eval_before.1, 4)} bytes_per_tok=${fmt_f64(eval_before.2, 3)}\n")?
+
+    let predictor = Predictor.new(m.cfg.k, 0, 128, 4242)
+    let pred_adam = Adam.new(predictor.mlp.params.len())
+    let reservoir: Vec<u64> = []
+    let pending: Vec<u8> = []
+    let tok_buf: Vec<u64> = []
+    let consumed = 0u64
+    let run_bytes = 0u64
+    let run_tokens = 0u64
+    let run_updates = 0u64
+    let rollbacks = 0u64
+    let t0 = std.perf.now_ns()
+    let done = false
+    while !done {
+        if max_bytes > 0 && consumed >= max_bytes { break }
+        let want = if max_bytes > 0 && max_bytes - consumed < chunk_size {
+            max_bytes - consumed
+        } else { chunk_size }
+        if st.offset >= total_size { break }
+        let read_want = if want < total_size - st.offset { want } else { total_size - st.offset }
+        let raw = read_slice(data_path, st.offset, read_want)?
+        if raw.len() == 0 { break }
+        consumed += raw.len()
+        st.offset += raw.len()
+        // prepend pending partial chunk, hold back tail after last separator
+        let data: Vec<u8> = []
+        for i in 0u64..pending.len() { data.push(pending[i]) }
+        for i in 0u64..raw.len() { data.push(raw[i]) }
+        pending.truncate(0)
+        let last_sep = 0u64
+        let has_sep = false
+        for i in 0u64..data.len() {
+            if data[i] == 32u8 || data[i] == 10u8 { last_sep = i; has_sep = true }
+        }
+        let final_chunk = consumed >= max_bytes && max_bytes > 0 || st.offset >= total_size
+        let process_len = if has_sep && !final_chunk { last_sep + 1 } else { data.len() }
+        for i in process_len..data.len() { pending.push(data[i]) }
+        let toks = enc.encode(data.slice(0, process_len))
+        for i in 0u64..toks.len() { tok_buf.push(toks[i]) }
+        run_bytes += process_len
+        st.bytes_seen += process_len
+
+        let snapshot_params = m.params.clone()
+        let snapshot_m = adam.m.clone()
+        let snapshot_v = adam.v.clone()
+        let snapshot_adam_step = adam.step
+        let snapshot_step = m.step
+        let lr = (stream_lr(lr0, lr_min, st.bytes_seen, decay_bytes).to_f64() * st.lr_scale).to_f32()
+        let loss_sum = 0.0f64
+        let loss_batches = 0u64
+        let exploded = false
+        // reservoir replay batch before the chunk
+        if replay_cap > 0 && reservoir.len() > batch * seq + 1 {
+            let r = bpe_batch_update(mut m, mut adam, mut predictor, mut pred_adam, reservoir, 0, seq, batch, lr * 0.5f32, 0.0f32, 0.0f32, 7)
+            if r.exploded { exploded = true }
+        }
+        let pos = 0u64
+        while !exploded && pos + batch * seq + 1 <= tok_buf.len() {
+            let r = bpe_batch_update(mut m, mut adam, mut predictor, mut pred_adam, tok_buf, pos, seq, batch, lr, jepa_aux, sigreg_w, 1000 + run_updates)
+            if r.exploded { exploded = true; break }
+            loss_sum += r.loss
+            loss_batches += 1
+            run_updates += 1
+            run_tokens += batch * seq
+            pos += batch * seq
+            if replay_cap > 0 && reservoir.len() > batch * seq + 1 && run_updates % 8 == 0 {
+                let rr = bpe_batch_update(mut m, mut adam, mut predictor, mut pred_adam, reservoir, (run_updates * 977) % (reservoir.len() - batch * seq - 1), seq, batch, lr * 0.5f32, 0.0f32, 0.0f32, 7)
+                if rr.exploded { exploded = true; break }
+            }
+        }
+        // keep unconsumed tail tokens for the next chunk
+        let tail: Vec<u64> = []
+        for i in pos..tok_buf.len() { tail.push(tok_buf[i]) }
+        tok_buf.truncate(0)
+        for i in 0u64..tail.len() { tok_buf.push(tail[i]) }
+        if exploded {
+            m.params = snapshot_params
+            adam.m = snapshot_m
+            adam.v = snapshot_v
+            adam.step = snapshot_adam_step
+            m.step = snapshot_step
+            rollbacks += 1
+            st.lr_scale *= 0.5
+            out("chunk ROLLED BACK; lr_scale now ${fmt_f64(st.lr_scale, 4)}\n")?
+        } else {
+            if replay_cap > 0 {
+                for i in 0u64..toks.len() { reservoir.push(toks[i]) }
+                if reservoir.len() > replay_cap {
+                    let drop = reservoir.len() - replay_cap
+                    for i in 0u64..replay_cap { reservoir[i] = reservoir[i + drop] }
+                    reservoir.truncate(replay_cap)
+                }
+            }
+            if loss_batches > 0 {
+                let mean = loss_sum / loss_batches.to_f64()
+                st.loss_ema = if st.loss_ema == 0.0 { mean } else { 0.9 * st.loss_ema + 0.1 * mean }
+            }
+        }
+        st.chunks += 1
+        let elapsed = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("chunk ${st.chunks} offset=${st.offset} loss_tok=${fmt_f64(if loss_batches > 0 { loss_sum / loss_batches.to_f64() } else { 0.0 }, 4)} ema=${fmt_f64(st.loss_ema, 4)} lr=${fmt_f64(lr.to_f64(), 6)} updates=$run_updates bytes_per_s=${fmt_f64(run_bytes.to_f64() / elapsed, 0)} tokens_per_s=${fmt_f64(run_tokens.to_f64() / elapsed, 0)}\n")?
+        if checkpoint_every > 0 && st.chunks % checkpoint_every == 0 {
+            save_or_fail(path, m, adam, true)?
+            try { st.save(state_path)? } catch {
+                CheckpointError { message } => fail CliError { message: message },
+            }
+        }
+        if raw.len() < read_want { done = true }
+    }
+    save_or_fail(path, m, adam, true)?
+    try { st.save(state_path)? } catch {
+        CheckpointError { message } => fail CliError { message: message },
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let eval_after: (f64, f64, f64) = if held.len() > 0 { eval_loss_bpe(m, mut enc, held, seq, eval_windows) } else { (0.0, 0.0, 0.0) }
+    out("stream-bpe done run_bytes=$run_bytes total_bytes_seen=${st.bytes_seen} run_tokens=$run_tokens updates=$run_updates rollbacks=$rollbacks seconds=${fmt_f64(secs, 2)} bytes_per_s=${fmt_f64(run_bytes.to_f64() / secs, 0)} tokens_per_s=${fmt_f64(run_tokens.to_f64() / secs, 0)} loss_ema_tok=${fmt_f64(st.loss_ema, 4)} eval_before_nats_byte=${fmt_f64(eval_before.0, 4)} eval_after_nats_byte=${fmt_f64(eval_after.0, 4)} eval_after_nats_tok=${fmt_f64(eval_after.1, 4)} bytes_per_tok=${fmt_f64(eval_after.2, 3)} next_offset=${st.offset} saved=$path state=$state_path\n")?
+}
+
+pub fn generate_bpe(m: Model, mut enc: BpeEncoder, prompt: str, n: u64, temperature: f32, seed: u64) -> str {
+    let rng = std.rand.seeded(seed)
+    let state = zeros(m.cfg.layers * m.cfg.d)
+    let ptoks = enc.encode(std.bytes.of_str(prompt))
+    let logits = zeros(m.cfg.vocab)
+    if ptoks.len() == 0 {
+        logits = m.step_tok(10, mut state)
+    } else {
+        for i in 0u64..ptoks.len() { logits = m.step_tok(ptoks[i], mut state) }
+    }
+    let out_toks: Vec<u64> = []
+    for _i in 0u64..n {
+        let next = sample_logits_tok(logits, temperature, mut rng)
+        out_toks.push(next)
+        logits = m.step_tok(next, mut state)
+    }
+    let bytes = enc.bpe.decode(out_toks)
+    let all: Vec<u8> = []
+    let pb = std.bytes.of_str(prompt)
+    for i in 0u64..pb.len() { all.push(pb[i]) }
+    for i in 0u64..bytes.len() { all.push(bytes[i]) }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(all)
+    b.to_str() ?? ""
+}
+
+pub fn sample_logits_tok(logits: [f32], temperature: f32, mut rng: std.rand.Rng) -> u64 {
+    if temperature <= 0.01f32 {
+        let best = 0u64
+        for i in 1u64..logits.len() { if logits[i] > logits[best] { best = i } }
+        return best
+    }
+    let mx = logits[0]
+    for i in 1u64..logits.len() { if logits[i] > mx { mx = logits[i] } }
+    let sum = 0.0f64
+    let probs = zeros(logits.len())
+    for i in 0u64..logits.len() {
+        let e = std.f64.exp(((logits[i] - mx) / temperature).to_f64())
+        probs[i] = e.to_f32()
+        sum += e
+    }
+    let draw = rng.unit() * sum
+    let acc = 0.0f64
+    for i in 0u64..logits.len() {
+        acc += probs[i].to_f64()
+        if draw <= acc { return i }
+    }
+    logits.len() - 1
+}
+
+pub fn cmd_generate_bpe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck-bpe.bin")
+    let bpe_path = flag(args, "--bpe", "models/bpe2048.txt")
+    let loaded = load_or_fail(path)?
+    let bpe = load_bpe_or_fail(bpe_path)?
+    require_bpe_vocab(loaded.model, bpe, "generate-bpe")?
+    let enc = BpeEncoder.new(bpe)
+    let prompt = flag(args, "--prompt", "Hello, how are you?\n")
+    let n = flag_u64(args, "-n", 80)
+    let temp = flag_f32(args, "--temp", 0.8f32)
+    let seed = flag_u64(args, "--seed", 7)
+    let t0 = std.perf.now_ns()
+    let text = generate_bpe(loaded.model, mut enc, prompt, n, temp, seed)
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    out("$text\n")?
+    std.sys.Stdio.eprintln("[generated $n tokens in ${fmt_f64(secs, 3)}s = ${fmt_f64(n.to_f64() / secs, 1)} tok/s temp=$temp]")
+}
+
+/// Token-level option NLL for decide-bpe (nats per byte of option).
+pub fn option_nll_bpe(m: Model, mut enc: BpeEncoder, context: str, option: str) -> (f64, f64) {
+    let ctoks = enc.encode(std.bytes.of_str(context))
+    let otoks = enc.encode(std.bytes.of_str(option))
+    if otoks.len() == 0 { return (0.0, 0.0) }
+    let state = zeros(m.cfg.layers * m.cfg.d)
+    let logits = zeros(m.cfg.vocab)
+    if ctoks.len() == 0 {
+        logits = m.step_tok(10, mut state)
+    } else {
+        for i in 0u64..ctoks.len() { logits = m.step_tok(ctoks[i], mut state) }
+    }
+    let total = 0.0f64
+    for i in 0u64..otoks.len() {
+        let mx = logits[0]
+        for j in 1u64..m.cfg.vocab { if logits[j] > mx { mx = logits[j] } }
+        let sum = 0.0f64
+        for j in 0u64..m.cfg.vocab { sum += std.f64.exp((logits[j] - mx).to_f64()) }
+        total += -((logits[otoks[i]] - mx).to_f64() - std.f64.ln(sum))
+        logits = m.step_tok(otoks[i], mut state)
+    }
+    (total / option.len().to_f64(), total)
+}
+
+/// Rank options with the BPE model + the same episodic-memory evidence,
+/// margin/confidence/abstention as byte `decide` (shared rank_decision).
+/// Memory is retrieval grounding, reported separately from model NLL.
+pub fn decide_bpe(m: Model, mut enc: BpeEncoder, mem: EpisodicMemory, context: str, options: Vec<str>, memory_weight: f64, memory_gate: f64, margin_threshold: f64, max_nll: f64) -> Decision {
+    let scored: Vec<OptionScore> = []
+    for i in 0u64..options.len() {
+        let (mean_nll, total_nll) = option_nll_bpe(m, mut enc, context, options[i])
+        let (mem_score, mem_text) = memory_evidence(mem, context, options[i], memory_gate)
+        scored.push(OptionScore {
+            option: options[i].clone(),
+            nll_per_byte: mean_nll,
+            total_nll: total_nll,
+            memory_score: mem_score,
+            memory_text: mem_text,
+            score: -mean_nll + memory_weight * mem_score,
+        })
+    }
+    rank_decision(mut scored, margin_threshold, max_nll)
+}
+
+pub fn cmd_decide_bpe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let path = flag(args, "--model", "models/blooduck-bpe.bin")
+    let bpe_path = flag(args, "--bpe", "models/bpe2048.txt")
+    let mem_path = flag(args, "--memory", "models/memory.txt")
+    let context = flag(args, "--context", "")
+    let options = collect_options(args)
+    if options.len() < 2 {
+        fail CliError { message: "decide-bpe needs at least two options: --option A --option B (or --options 'A|B|C')" }
+    }
+    let loaded = load_or_fail(path)?
+    let bpe = load_bpe_or_fail(bpe_path)?
+    require_bpe_vocab(loaded.model, bpe, "decide-bpe")?
+    let enc = BpeEncoder.new(bpe)
+    let mem = if has_flag(args, "--no-memory") {
+        EpisodicMemory.new(20000)
+    } else {
+        try { EpisodicMemory.load(mem_path, 20000)? } catch {
+            CheckpointError { .. } => EpisodicMemory.new(20000),
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let dec = decide_bpe(loaded.model, mut enc, mem, context, options,
+        flag_f64(args, "--memory-weight", 1.5),
+        flag_f64(args, "--memory-gate", 0.8),
+        flag_f64(args, "--margin", 0.05),
+        flag_f64(args, "--max-nll", 4.5))
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    out("context: $context\n")?
+    for i in 0u64..dec.ranked.len() {
+        let r = dec.ranked[i]
+        let evidence = if r.memory_text.len() > 0 {
+            "memory ${fmt_f64(r.memory_score, 3)}: \"${r.memory_text}\""
+        } else { "memory: none" }
+        out("${i + 1}. \"${r.option}\" score=${fmt_f64(r.score, 4)} nll_per_byte=${fmt_f64(r.nll_per_byte, 4)} ppl=${fmt_f64(std.f64.exp(r.nll_per_byte), 2)} $evidence\n")?
+    }
+    if dec.abstain {
+        out("decision: ABSTAIN (${dec.reason}) margin=${fmt_f64(dec.margin, 4)} confidence=${fmt_f64(dec.confidence, 3)} latency_ms=${fmt_f64(ms, 1)}\n")?
+    } else {
+        out("decision: \"${dec.ranked[0].option}\" margin=${fmt_f64(dec.margin, 4)} confidence=${fmt_f64(dec.confidence, 3)} latency_ms=${fmt_f64(ms, 1)}\n")?
+    }
+}

@@ -1,0 +1,118 @@
+namespace blooduck
+
+test "bpe round trip incl persian byte fallback" {
+    let corpus = std.bytes.of_str("the cat sat on the mat. the dog sat on the log. hello world hello blooduck. the cat and the dog are friends. ")
+    let data: Vec<u8> = []
+    for _r in 0u64..40 {
+        for i in 0u64..corpus.len() { data.push(corpus[i]) }
+    }
+    let bpe = Bpe.train(data, 320)
+    assert bpe.vocab() > 256u64
+    let enc = BpeEncoder.new(bpe)
+    let text = "hello the cat سلام دنیا blooduck zxqv"
+    let toks = enc.encode(std.bytes.of_str(text))
+    let back = bpe.decode(toks)
+    let orig = std.bytes.of_str(text)
+    assert back.len() == orig.len()
+    for i in 0u64..orig.len() { assert back[i] == orig[i] }
+    // compression on training-like text
+    let toks2 = enc.encode(data.slice(0, 1000))
+    assert toks2.len() < 700u64
+    // deterministic retrain
+    let bpe2 = Bpe.train(data, 320)
+    assert bpe2.merges_a.len() == bpe.merges_a.len()
+    for i in 0u64..bpe.merges_a.len() {
+        assert bpe2.merges_a[i] == bpe.merges_a[i]
+        assert bpe2.merges_b[i] == bpe.merges_b[i]
+    }
+}
+
+test "bpe tied head gradient check" {
+    let cfg = Config { d: 16, layers: 2, k: 8, vocab: 320 }
+    let m = Model.new(cfg, 42)
+    let inputs: Vec<u64> = [300u64, 104u64, 301u64, 32u64, 302u64, 104u64]
+    let targets: Vec<u64> = [104u64, 301u64, 32u64, 302u64, 104u64, 300u64]
+    let cache = m.forward_tok(inputs, targets, [])
+    let grads = zeros(cfg.param_count())
+    m.backward_tok(cache, inputs, targets, [], [], mut grads)
+    let rng = std.rand.seeded(7)
+    let eps = 0.002f32
+    let worst = 0.0f64
+    for _trial in 0u64..80 {
+        let idx = rng.below(cfg.param_count())
+        let orig = m.params[idx]
+        m.params[idx] = orig + eps
+        let lp = m.forward_tok(inputs, targets, []).loss
+        m.params[idx] = orig - eps
+        let lm = m.forward_tok(inputs, targets, []).loss
+        m.params[idx] = orig
+        let numeric = (lp - lm) / (2.0 * eps.to_f64())
+        let analytic = grads[idx].to_f64()
+        let denom = std.f64.max(std.f64.max(if numeric < 0.0 { -numeric } else { numeric }, if analytic < 0.0 { -analytic } else { analytic }), 2.0e-3)
+        let rel = (if numeric > analytic { numeric - analytic } else { analytic - numeric }) / denom
+        if rel > worst { worst = rel }
+    }
+    assert worst < 0.02
+}
+
+test "bpe checkpoint round trip bduk2" {
+    provide { std.sys.Host } {
+        let cfg = Config { d: 16, layers: 2, k: 8, vocab: 2048 }
+        let m = Model.new(cfg, 99)
+        m.step = 4242
+        let adam = Adam.new(cfg.param_count())
+        adam.step = 55
+        let path = "/tmp/blooduck-bpe-ckpt-test.bin"
+        save_checkpoint(path, m, adam, true)?
+        let loaded = load_checkpoint(path)?
+        assert loaded.model.cfg.vocab == 2048u64
+        assert loaded.model.step == 4242u64
+        assert loaded.adam.step == 55u64
+        for i in 0u64..cfg.param_count() {
+            assert loaded.model.params[i] == m.params[i]
+        }
+    }
+}
+
+test "decide bpe ranks memory-backed option first" {
+    let corpus = std.bytes.of_str("the cat sat on the mat. the dog sat on the log. hello world hello blooduck. ")
+    let data: Vec<u8> = []
+    for _r in 0u64..40 {
+        for i in 0u64..corpus.len() { data.push(corpus[i]) }
+    }
+    let bpe = Bpe.train(data, 320)
+    let enc = BpeEncoder.new(bpe)
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: bpe.vocab() }
+    let m = Model.new(cfg, 42)
+    let mem = EpisodicMemory.new(100)
+    let _ = mem.teach("the duck is named blooduck and lives on the cpu")
+    let options: Vec<str> = ["blooduck", "zxqvkj"]
+    let dec = decide_bpe(m, mut enc, mem, "the duck is named", options, 2.0, 0.8, 0.05, 4.5)
+    assert dec.ranked.len() == 2
+    assert dec.ranked[0].option == "blooduck"
+    assert dec.ranked[0].memory_score > 0.0
+    assert dec.ranked[0].memory_text.len() > 0
+    assert dec.margin > 0.0
+}
+
+test "decide bpe abstains on identical options and weak evidence" {
+    let corpus = std.bytes.of_str("the cat sat on the mat. the dog sat on the log. hello world. ")
+    let data: Vec<u8> = []
+    for _r in 0u64..40 {
+        for i in 0u64..corpus.len() { data.push(corpus[i]) }
+    }
+    let bpe = Bpe.train(data, 320)
+    let enc = BpeEncoder.new(bpe)
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: bpe.vocab() }
+    let m = Model.new(cfg, 42)
+    let mem = EpisodicMemory.new(100)
+    let _ = mem.teach("completely unrelated episode about rainfall")
+    // weak/topical evidence must abstain: score 0, no source text
+    let (ev, txt) = memory_evidence(mem, "quantum chromodynamics lattice", "gluon", 0.8)
+    assert ev == 0.0
+    assert txt.len() == 0
+    let options: Vec<str> = ["same", "same"]
+    let dec = decide_bpe(m, mut enc, mem, "context", options, 0.5, 0.8, 0.05, 99.0)
+    assert dec.abstain
+    assert dec.margin < 0.05
+}

@@ -216,3 +216,55 @@ resumable default). Benchmark gate: batched tape training measured
 sleep keep the hand path while batch=1 online/conversation learning,
 JEPA-aux stream, decode and decide use the runtime (decode ~35%
 faster). Numbers and gates in RESULTS.md.
+
+## BPE model (2026-12-27)
+
+Byte-level BPE vocab 2048 (byte-fallback: Persian/any script
+round-trips), tied embedding/head, d320 L4 = 1,521,856 params,
+`models/blooduck-bpe.bin` + merges `models/bpe2048.txt`, streamed
+16.78MB of BabyLM mix (31.5%), held-out 1.3032 nats/byte (500
+token-windows; 1.4801 at 8.39MB, 1.3634 at 12.06MB), ~2,055 B/s
+train at full host speed.
+Byte model kept as fallback. Continue/resume:
+
+```sh
+./blooduck stream-bpe --data data/babylm/babylm-mix.txt \
+  --model models/blooduck-bpe.bin --bpe models/bpe2048.txt \
+  --state models/bpe.state --resume --max-bytes 8388608 \
+  --chunk 262144 --seq 128 --batch 8 --lr 0.002 --decay-bytes 2000000 \
+  --eval-data data/babylm/babylm-heldout.txt --eval-windows 500
+./blooduck generate-bpe --model models/blooduck-bpe.bin \
+  --bpe models/bpe2048.txt --prompt "Hello, how are you?" -n 60 --temp 0.5
+./blooduck decide-bpe --context "geomind runs on the" \
+  --option " cpu" --option " moon"   # episodic-memory grounded, abstains
+./blooduck experiment decide-bpe     # fact-choice + continuation JSON
+```
+
+Use `*-bpe` commands for vocab!=256 models; byte and BPE commands
+now guard vocab both ways and fail loudly on a mismatch.
+decide-bpe shares byte decide's memory evidence/abstention
+(fact choice 50/50 with memory vs 27/50 without at 16.78MB after
+the 2026-12-28 word-boundary evidence fix; `experiment
+decide-calib` sweeps memory weight x gate on dev/test fact sets —
+defaults w=1.5, gate=0.8 saturate at 300/300 taught, stale memory
+is fully trusted, conflicted memory cancels to chance).
+Samples/limits in RESULTS.md — not a chatbot yet.
+
+## codemix pure-code LM (2026-12-27)
+
+Heuristic-learning test: a code-only context-mixing byte model
+(n-gram + word experts in bounded hash tables, match/copy expert,
+online logistic mixing — no neural net, build = one counting pass).
+Equal-data build 16.9s, held-out 1.3647 nats/byte frozen sequential
+(BPE neural 1.4801 windowed, 4,082s train); full 53.3MB build 112s,
+held-out 1.1928. Size is the trade-off (207MB–1.16GB vs 18MB
+checkpoint, corpus retained). Details/verdict in RESULTS.md.
+
+```sh
+./blooduck codemix --train-bytes 8388608 --save models/codemix-equal.cmix \
+  --eval-data data/babylm/babylm-heldout.txt --eval-bytes 1048576
+./blooduck codemix --scale XL \
+  --eval-data data/babylm/babylm-heldout.txt --eval-bytes 1048576
+./blooduck codemix --load models/codemix-equal.cmix \
+  --generate 300 --prompt "Hello, how are you?" --temp 0.8
+```

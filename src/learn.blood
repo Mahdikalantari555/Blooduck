@@ -161,7 +161,7 @@ priv fn fact_probe_decide(mm: Model, facts: Vec<(str, str, str)>) -> u64 {
         let (name, good, bad) = facts[i]
         let mem_empty = EpisodicMemory.new(10)
         let options: Vec<str> = if i % 2 == 0 { [good.clone(), bad.clone()] } else { [bad.clone(), good.clone()] }
-        let dec = decide(mm, mut mem_empty, "the $name is ", options, 0.0, 0.0, 99.0)
+        let dec = decide(mm, mut mem_empty, "the $name is ", options, 0.0, 0.8, 0.0, 99.0)
         if dec.ranked[0].option == good { correct += 1 }
     }
     correct

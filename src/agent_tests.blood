@@ -31,7 +31,7 @@ test "agent validation enforces allowlist and schema" {
 }
 
 test "agent turn grounds recall and abstains when unanswerable" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let mem = EpisodicMemory.new(100)
     let state = AgentState.new()

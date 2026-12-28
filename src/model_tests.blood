@@ -1,7 +1,7 @@
 namespace blooduck
 
 test "gradient check tiny config" {
-    let cfg = Config { d: 8, layers: 2, k: 4 }
+    let cfg = Config { d: 8, layers: 2, k: 4, vocab: 256 }
     let m = Model.new(cfg, 42)
     let inputs: Vec<u8> = [104u8, 101u8, 108u8, 108u8, 111u8]
     let targets: Vec<u8> = [101u8, 108u8, 108u8, 111u8, 32u8]
@@ -29,7 +29,7 @@ test "gradient check tiny config" {
 }
 
 test "chunk latent gradient check" {
-    let cfg = Config { d: 8, layers: 2, k: 4 }
+    let cfg = Config { d: 8, layers: 2, k: 4, vocab: 256 }
     let m = Model.new(cfg, 123)
     let inputs: Vec<u8> = [97u8, 98u8, 99u8, 100u8]
     let targets: Vec<u8> = [98u8, 99u8, 100u8, 101u8]
@@ -75,7 +75,7 @@ test "chunk latent gradient check" {
 }
 
 test "step matches forward probs" {
-    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let cfg = Config { d: 16, layers: 2, k: 8, vocab: 256 }
     let m = Model.new(cfg, 5)
     let inputs: Vec<u8> = [65u8, 66u8, 67u8]
     let targets: Vec<u8> = [66u8, 67u8, 68u8]

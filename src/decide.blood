@@ -53,58 +53,102 @@ pub fn option_nll(m: Model, context: str, option: str) -> (f64, f64) {
     (total / obytes.len().to_f64(), total)
 }
 
-/// Rank options. `mem` may be empty; memory evidence uses the existing
-/// abstaining recall (threshold 0.35) on context+option.
-pub fn decide(m: Model, mut mem: EpisodicMemory, context: str, options: Vec<str>, memory_weight: f64, margin_threshold: f64, max_nll: f64) -> Decision {
-    let scored: Vec<OptionScore> = []
-    for i in 0u64..options.len() {
-        let (mean_nll, total_nll) = option_nll(m, context, options[i])
-        // Memory evidence: best episode by context-token overlap, boosted
-        // when the episode literally states this option (taught fact
-        // "the ada is red..."). Topical recall alone ties both options
-        // (both retrieve some fact); overlap+containment separates them.
-        // Below 0.8 the evidence abstains (score 0, no source text).
-        let mem_score = 0.0f64
-        let mem_text = ""
-        let ctx_tokens = context.trim().split(" ")
-        for e in 0u64..mem.items.len() {
-            let ep = mem.items[e].text.clone()
-            // IDF-weighted overlap: rare context tokens (names, ids) count
-            // far more than common ones (the/is), so the episode about the
-            // right entity beats an episode that merely states the option.
-            let overlap = 0.0f64
-            let counted = 0.0f64
-            for t in 0u64..ctx_tokens.len() {
-                if ctx_tokens[t].len() < 2 { continue }
-                let df = 0u64
-                for e2 in 0u64..mem.items.len() {
-                    if mem.items[e2].text.contains(ctx_tokens[t]) { df += 1 }
-                }
-                let w = std.f64.ln(1.0 + mem.items.len().to_f64() / (df.to_f64() + 1.0))
-                counted += w
-                if ep.contains(ctx_tokens[t]) { overlap += w }
-            }
-            let ratio = if counted > 0.0 { overlap / counted } else { 0.0 }
-            let contains = options[i].len() >= 3 && ep.contains(options[i])
-            let ev = ratio + if contains { 0.5 } else { 0.0 }
-            if ev > mem_score {
-                mem_score = ev
-                mem_text = ep
-            }
+/// Word-boundary substring match: `needle` (trimmed) occurs in `text`
+/// not flanked by a word byte [A-Za-z0-9_] or a non-ASCII byte.
+/// Plain substring matching let entity "ada" match episodes about
+/// "ada1" and gave a wrong option full evidence (measured 2026-12-28
+/// in the decide-calib test); grounding must not confuse entities
+/// whose names share a prefix.
+pub fn contains_word(text: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.len() == 0 { return false }
+    let tb = std.bytes.of_str(text)
+    let nb = std.bytes.of_str(n)
+    if nb.len() > tb.len() { return false }
+    for start in 0u64..(tb.len() - nb.len() + 1) {
+        let same = true
+        for j in 0u64..nb.len() {
+            if tb[start + j] != nb[j] { same = false; break }
         }
-        if mem_score < 0.8 {
-            mem_score = 0.0
-            mem_text = ""
+        if !same { continue }
+        let before_ok = if start == 0 { true } else {
+            let b = tb[start - 1]
+            !(b >= 48u8 && b <= 57u8) && !(b >= 65u8 && b <= 90u8)
+                && !(b >= 97u8 && b <= 122u8) && b != 95u8 && b < 128u8
         }
-        scored.push(OptionScore {
-            option: options[i].clone(),
-            nll_per_byte: mean_nll,
-            total_nll: total_nll,
-            memory_score: mem_score,
-            memory_text: mem_text,
-            score: -mean_nll + memory_weight * mem_score,
-        })
+        let end = start + nb.len()
+        let after_ok = if end >= tb.len() { true } else {
+            let b = tb[end]
+            !(b >= 48u8 && b <= 57u8) && !(b >= 65u8 && b <= 90u8)
+                && !(b >= 97u8 && b <= 122u8) && b != 95u8 && b < 128u8
+        }
+        if before_ok && after_ok { return true }
     }
+    false
+}
+
+/// Episodic-memory evidence for one option: best episode by IDF-weighted
+/// context-token overlap, counted ONLY when the episode literally states
+/// this option (taught fact "the ada is red..."). A topical episode that
+/// matches the context but does not state the option is not evidence for
+/// that option — counting it inflated every option equally and let a
+/// wrong option (" moon") outscore the taught one (" cpu") on model NLL
+/// alone (measured 2026-12-28). Paraphrase options therefore get no
+/// memory evidence and the decision rests on NLL/abstention: safer
+/// grounding. Below `gate` the evidence abstains (score 0, no source
+/// text); gate 0.0 returns the raw score (calibration use).
+/// Shared by byte `decide` and BPE `decide_bpe` so both ground identically.
+pub fn memory_evidence(mem: EpisodicMemory, context: str, option: str, gate: f64) -> (f64, str) {
+    let mem_score = 0.0f64
+    let mem_text = ""
+    let ctx_tokens = context.trim().split(" ")
+    // IDF weights are episode-independent: compute once per token, not
+    // once per (episode, token) pair. The naive form was O(E^2 * T)
+    // substring scans and made decide latency explode as memory grew;
+    // hoisting keeps the arithmetic (and therefore every score)
+    // bit-identical at O(E * T). Measured 2026-12-28, decide-calib.
+    let token_w: Vec<f64> = []
+    let counted = 0.0f64
+    for t in 0u64..ctx_tokens.len() {
+        if ctx_tokens[t].len() < 2 {
+            token_w.push(0.0)
+            continue
+        }
+        let df = 0u64
+        for e2 in 0u64..mem.items.len() {
+            if contains_word(mem.items[e2].text, ctx_tokens[t]) { df += 1 }
+        }
+        let w = std.f64.ln(1.0 + mem.items.len().to_f64() / (df.to_f64() + 1.0))
+        token_w.push(w)
+        counted += w
+    }
+    for e in 0u64..mem.items.len() {
+        let ep = mem.items[e].text.clone()
+        // IDF-weighted overlap: rare context tokens (names, ids) count
+        // far more than common ones (the/is), so the episode about the
+        // right entity beats an episode that merely states the option.
+        let overlap = 0.0f64
+        for t in 0u64..ctx_tokens.len() {
+            if ctx_tokens[t].len() < 2 { continue }
+            if contains_word(ep, ctx_tokens[t]) { overlap += token_w[t] }
+        }
+        let ratio = if counted > 0.0 { overlap / counted } else { 0.0 }
+        let contains = option.len() >= 3 && contains_word(ep, option)
+        let ev = if contains { ratio + 0.5 } else { 0.0 }
+        if ev > mem_score {
+            mem_score = ev
+            mem_text = ep
+        }
+    }
+    if mem_score < gate {
+        return (0.0, "")
+    }
+    (mem_score, mem_text)
+}
+
+/// Sort scored options and apply margin / out-of-distribution abstention.
+/// Shared by byte and BPE decide paths.
+pub fn rank_decision(mut scored: Vec<OptionScore>, margin_threshold: f64, max_nll: f64) -> Decision {
     // selection sort, descending score (option counts are small)
     for i in 0u64..scored.len() {
         let best = i
@@ -118,7 +162,7 @@ pub fn decide(m: Model, mut mem: EpisodicMemory, context: str, options: Vec<str>
         }
     }
     if scored.len() == 0 {
-        return Decision { ranked: scored, margin: 0.0, confidence: 0.0, abstain: true, reason: "no options given" }
+        return Decision { ranked: scored.clone(), margin: 0.0, confidence: 0.0, abstain: true, reason: "no options given" }
     }
     let margin = if scored.len() > 1 { scored[0].score - scored[1].score } else { 1.0 }
     // softmax confidence over scores (temperature 1 nat)
@@ -136,7 +180,25 @@ pub fn decide(m: Model, mut mem: EpisodicMemory, context: str, options: Vec<str>
         abstain = true
         reason = "best option NLL ${fmt_f64(scored[0].nll_per_byte, 3)}/byte above ${fmt_f64(max_nll, 3)} with no memory evidence: outside what the model knows"
     }
-    Decision { ranked: scored, margin: margin, confidence: confidence, abstain: abstain, reason: reason }
+    Decision { ranked: scored.clone(), margin: margin, confidence: confidence, abstain: abstain, reason: reason }
+}
+
+/// Rank options with the byte model. `mem` may be empty.
+pub fn decide(m: Model, mut mem: EpisodicMemory, context: str, options: Vec<str>, memory_weight: f64, memory_gate: f64, margin_threshold: f64, max_nll: f64) -> Decision {
+    let scored: Vec<OptionScore> = []
+    for i in 0u64..options.len() {
+        let (mean_nll, total_nll) = option_nll(m, context, options[i])
+        let (mem_score, mem_text) = memory_evidence(mem, context, options[i], memory_gate)
+        scored.push(OptionScore {
+            option: options[i].clone(),
+            nll_per_byte: mean_nll,
+            total_nll: total_nll,
+            memory_score: mem_score,
+            memory_text: mem_text,
+            score: -mean_nll + memory_weight * mem_score,
+        })
+    }
+    rank_decision(mut scored, margin_threshold, max_nll)
 }
 
 priv fn collect_options(args: [str]) -> Vec<str> {
@@ -164,12 +226,14 @@ pub fn cmd_decide(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
         fail CliError { message: "decide needs at least two options: --option A --option B (or --options 'A|B|C')" }
     }
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "decide")?
     let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
         CheckpointError { .. } => EpisodicMemory.new(20000),
     }
     let t0 = std.perf.now_ns()
     let dec = decide(loaded.model, mut mem, context, options,
         flag_f64(args, "--memory-weight", 1.5),
+        flag_f64(args, "--memory-gate", 0.8),
         flag_f64(args, "--margin", 0.05),
         flag_f64(args, "--max-nll", 4.5))
     let ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6

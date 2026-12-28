@@ -1,0 +1,34 @@
+stream-bpe source=data/babylm/babylm-mix.txt model=models/blooduck-bpe.bin params=1521856 vocab=2048 start_offset=0 bytes_seen=0 chunk=262144 seq=128 batch=8 lr0=0.002 jepa_aux=0.0 eval_before_nats_byte=2.2731 eval_nats_tok=7.7631 bytes_per_tok=3.415
+chunk 1 offset=262144 loss_tok=6.8803 ema=6.8803 lr=0.001881 updates=83 bytes_per_s=2466 tokens_per_s=800
+chunk 2 offset=524288 loss_tok=6.8864 ema=6.8809 lr=0.001780 updates=160 bytes_per_s=2375 tokens_per_s=742
+chunk 3 offset=786432 loss_tok=6.6809 ema=6.8609 lr=0.001694 updates=245 bytes_per_s=2264 tokens_per_s=722
+chunk 4 offset=1048576 loss_tok=6.5792 ema=6.8327 lr=0.001620 updates=332 bytes_per_s=2192 tokens_per_s=711
+chunk 5 offset=1310720 loss_tok=6.6421 ema=6.8136 lr=0.001554 updates=414 bytes_per_s=2182 tokens_per_s=706
+chunk 6 offset=1572864 loss_tok=6.5034 ema=6.7826 lr=0.001496 updates=495 bytes_per_s=2186 tokens_per_s=704
+chunk 7 offset=1835008 loss_tok=6.3593 ema=6.7403 lr=0.001444 updates=579 bytes_per_s=2167 tokens_per_s=700
+chunk 8 offset=2097152 loss_tok=5.9530 ema=6.6616 lr=0.001397 updates=677 bytes_per_s=2112 tokens_per_s=698
+chunk 9 offset=2359296 loss_tok=6.0516 ema=6.6006 lr=0.001355 updates=768 bytes_per_s=2087 tokens_per_s=696
+chunk 10 offset=2621440 loss_tok=6.1821 ema=6.5587 lr=0.001316 updates=853 bytes_per_s=2090 tokens_per_s=696
+chunk 11 offset=2883584 loss_tok=5.9875 ema=6.5016 lr=0.001280 updates=943 bytes_per_s=2075 tokens_per_s=695
+chunk 12 offset=3145728 loss_tok=6.0008 ema=6.4515 lr=0.001247 updates=1029 bytes_per_s=2071 tokens_per_s=694
+chunk 13 offset=3407872 loss_tok=5.9971 ema=6.4061 lr=0.001216 updates=1119 bytes_per_s=2061 tokens_per_s=693
+chunk 14 offset=3670016 loss_tok=5.7917 ema=6.3446 lr=0.001188 updates=1205 bytes_per_s=2062 tokens_per_s=693
+chunk 15 offset=3932160 loss_tok=5.7055 ema=6.2807 lr=0.001161 updates=1287 bytes_per_s=2067 tokens_per_s=693
+chunk 16 offset=4194304 loss_tok=5.6627 ema=6.2189 lr=0.001136 updates=1371 bytes_per_s=2069 tokens_per_s=693
+chunk 17 offset=4456448 loss_tok=5.4974 ema=6.1468 lr=0.001113 updates=1460 bytes_per_s=2063 tokens_per_s=692
+chunk 18 offset=4718592 loss_tok=5.5250 ema=6.0846 lr=0.001091 updates=1550 bytes_per_s=2059 tokens_per_s=693
+chunk 19 offset=4980736 loss_tok=5.3342 ema=6.0095 lr=0.001071 updates=1640 bytes_per_s=2051 tokens_per_s=691
+chunk 20 offset=5242880 loss_tok=5.3886 ema=5.9474 lr=0.001051 updates=1725 bytes_per_s=2053 tokens_per_s=692
+chunk 21 offset=5505024 loss_tok=5.3734 ema=5.8900 lr=0.001032 updates=1813 bytes_per_s=2052 tokens_per_s=692
+chunk 22 offset=5767168 loss_tok=5.3769 ema=5.8387 lr=0.001015 updates=1901 bytes_per_s=2051 tokens_per_s=692
+chunk 23 offset=6029312 loss_tok=5.4521 ema=5.8001 lr=0.000998 updates=1992 bytes_per_s=2044 tokens_per_s=692
+chunk 24 offset=6291456 loss_tok=5.1854 ema=5.7386 lr=0.000982 updates=2080 bytes_per_s=2044 tokens_per_s=692
+chunk 25 offset=6553600 loss_tok=5.1802 ema=5.6828 lr=0.000967 updates=2162 bytes_per_s=2049 tokens_per_s=692
+chunk 26 offset=6815744 loss_tok=5.1864 ema=5.6331 lr=0.000953 updates=2249 bytes_per_s=2050 tokens_per_s=693
+chunk 27 offset=7077888 loss_tok=5.1578 ema=5.5856 lr=0.000939 updates=2335 bytes_per_s=2050 tokens_per_s=693
+chunk 28 offset=7340032 loss_tok=5.1483 ema=5.5419 lr=0.000925 updates=2424 bytes_per_s=2049 tokens_per_s=693
+chunk 29 offset=7602176 loss_tok=5.0229 ema=5.4900 lr=0.000913 updates=2510 bytes_per_s=2050 tokens_per_s=693
+chunk 30 offset=7864320 loss_tok=5.1413 ema=5.4551 lr=0.000901 updates=2592 bytes_per_s=2054 tokens_per_s=693
+chunk 31 offset=8126464 loss_tok=5.0482 ema=5.4144 lr=0.000889 updates=2678 bytes_per_s=2054 tokens_per_s=693
+chunk 32 offset=8388608 loss_tok=5.0158 ema=5.3745 lr=0.000878 updates=2764 bytes_per_s=2055 tokens_per_s=693
+stream-bpe done run_bytes=8388608 total_bytes_seen=8388608 run_tokens=2830336 updates=2764 rollbacks=0 seconds=4082.29 bytes_per_s=2055 tokens_per_s=693 loss_ema_tok=5.3745 eval_before_nats_byte=2.2731 eval_after_nats_byte=1.4801 eval_after_nats_tok=5.0547 bytes_per_tok=3.415 next_offset=8388608 saved=models/blooduck-bpe.bin state=models/bpe.state

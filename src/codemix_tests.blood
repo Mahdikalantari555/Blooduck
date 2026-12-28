@@ -1,0 +1,117 @@
+namespace blooduck
+
+priv fn cm_tiny_cfg() -> CodemixCfg {
+    let cfg = CodemixCfg.default()
+    cfg.scale = 3
+    cfg.match_k = 4.0
+    cfg.match_max_w = 0.95
+    cfg.match_min = 8
+    cfg
+}
+
+priv fn cm_repeat(text: str, times: u64) -> Vec<u8> {
+    let src = std.bytes.of_str(text)
+    let data: Vec<u8> = []
+    for _r in 0u64..times {
+        for i in 0u64..src.len() { data.push(src[i]) }
+    }
+    data
+}
+
+test "codemix counts distribution and determinism" {
+    let data = cm_repeat("the cat sat on the mat. the dog sat on the log. hello world, hello blooduck. ", 30)
+    let cm = Codemix.new(cm_tiny_cfg())
+    cm.train_on(data, true)
+    assert cm.train_bytes == data.len()
+    assert cm.dense0_total == data.len()
+    // distribution is a proper distribution and matches scalar prob
+    cm.reset_context()
+    let ctx = std.bytes.of_str("the cat sat on the ")
+    for i in 0u64..ctx.len() { cm.feed_context(ctx[i]) }
+    let probs = cm.distribution()
+    let sum = 0.0f64
+    for b in 0u64..256 {
+        assert probs[b] >= 0.0
+        sum += probs[b]
+    }
+    assert sum > 0.999 && sum < 1.001
+    let (p_m, _w, _len) = cm.prob(109u8)
+    let diff = if probs[109] > p_m { probs[109] - p_m } else { p_m - probs[109] }
+    assert diff < 1.0e-9
+    // 'm' (mat) is far more likely than 'z' after this context
+    let (p_z, _w2, _len2) = cm.prob(122u8)
+    assert p_m > 10.0 * p_z
+    // deterministic: retrain from scratch, identical eval loss
+    let ev1 = cm.eval_on(data.slice(0, 500), false)
+    let cm2 = Codemix.new(cm_tiny_cfg())
+    cm2.train_on(data, true)
+    let ev2 = cm2.eval_on(data.slice(0, 500), false)
+    assert ev1.nats_per_byte == ev2.nats_per_byte
+    assert ev1.nats_per_byte < 1.0
+}
+
+test "codemix copy model predicts repeated phrase" {
+    let data = cm_repeat("alpha beta gamma delta epsilon zeta. ", 20)
+    let cm = Codemix.new(cm_tiny_cfg())
+    cm.train_on(data, true)
+    cm.reset_context()
+    let ctx = std.bytes.of_str("alpha beta gamma ")
+    for i in 0u64..ctx.len() { cm.feed_context(ctx[i]) }
+    let (pred, w, len) = cm.match_predict()
+    assert len >= 8u64
+    assert w > 0.5
+    assert pred == 100u64
+    // greedy generation continues the memorized phrase
+    let text = cm.generate("alpha beta gamma ", 13, 0.0, 7)
+    assert text == "alpha beta gamma delta epsilon"
+    // no-match ablation: weight is zero
+    let cfg = cm_tiny_cfg()
+    cfg.match_on = false
+    let cm3 = Codemix.new(cfg)
+    cm3.train_on(data, true)
+    cm3.reset_context()
+    for i in 0u64..ctx.len() { cm3.feed_context(ctx[i]) }
+    let (_p3, w3, _l3) = cm3.match_predict()
+    assert w3 == 0.0
+}
+
+test "codemix save load round trip and adaptive eval" {
+    provide { std.sys.Host } {
+        let data = cm_repeat("one two three four five six seven eight nine ten. ", 40)
+        let cm = Codemix.new(cm_tiny_cfg())
+        cm.train_on(data, true)
+        let path = "/tmp/blooduck-codemix-test.cmix"
+        cm.save(path)?
+        let loaded = Codemix.load(path)?
+        assert loaded.train_bytes == cm.train_bytes
+        assert loaded.occupied() == cm.occupied()
+        let ev1 = cm.eval_on(data.slice(0, 400), false)
+        let ev2 = loaded.eval_on(data.slice(0, 400), false)
+        assert ev1.nats_per_byte == ev2.nats_per_byte
+        // adaptive (prequential) eval on a shifted stream beats frozen
+        let shifted = cm_repeat("zebra xylophone quasar jupiter vortex. ", 30)
+        let frozen = loaded.eval_on(shifted, false)
+        let adapt = loaded.eval_on(shifted, true)
+        assert adapt.nats_per_byte < frozen.nats_per_byte
+    }
+}
+
+test "codemix prob never exceeds one under table eviction" {
+    // Tiny tables + enough distinct contexts => heavy eviction and
+    // inconsistent stored counts; scalar prob must stay <= 1.
+    let data: Vec<u8> = []
+    let state = 123456789u64
+    for _i in 0u64..60000 {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        data.push((97 + ((state >> 16) % 26)).to_u8())
+    }
+    let cm = Codemix.new(cm_tiny_cfg())
+    cm.train_on(data, true)
+    assert cm.total_evictions() > 0u64
+    cm.reset_context()
+    for pos in 0u64..2000 {
+        let (p, _w, _len) = cm.prob(data[pos])
+        assert p >= 0.0 && p <= 1.0
+        cm.feed_context(data[pos])
+    }
+}

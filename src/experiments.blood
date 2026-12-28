@@ -32,7 +32,7 @@ priv fn exp_baselines(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { C
     // neural: main checkpoint if present
     let neural_loss = -1.0f64
     let loaded = try { load_checkpoint("models/blooduck.bin")? } catch {
-        CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8 }, 0), adam: Adam.new(1), has_adam: false },
+        CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8, vocab: 256 }, 0), adam: Adam.new(1), has_adam: false },
     }
     if loaded.model.cfg.d > 8 {
         neural_loss = eval_loss(loaded.model, held, 128, 200)
@@ -50,7 +50,7 @@ priv fn clone_model(m: Model) -> Model {
 
 priv fn exp_continual(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let seed = flag_u64(args, "--seed", 42)
-    let cfg = Config { d: 96, layers: 2, k: 64 }
+    let cfg = Config { d: 96, layers: 2, k: 64, vocab: 256 }
     let base = Model.new(cfg, seed)
     let adam0 = Adam.new(cfg.param_count())
     let d0 = domain_stream(0, 60000, seed)
@@ -116,7 +116,7 @@ priv fn exp_jepa_views(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { 
     let arms: Vec<str> = ["none", "bad_view", "good_view"]
     let json: str = "{\"experiment\":\"jepa_views\",\"seed\":$seed,\"arms\":{"
     for arm_i in 0u64..arms.len() {
-        let cfg = Config { d: 96, layers: 2, k: 64 }
+        let cfg = Config { d: 96, layers: 2, k: 64, vocab: 256 }
         let m = Model.new(cfg, seed)
         let adam = Adam.new(cfg.param_count())
         let facts = make_facts(400, seed)
@@ -282,10 +282,12 @@ pub fn cmd_experiment(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { C
         "vl-head" => exp_vl_head(args)?,
         "stream" => exp_stream(args)?,
         "decide" => exp_decide(args)?,
+        "decide-bpe" => exp_decide_bpe(args)?,
+        "decide-calib" => exp_decide_calib(args)?,
         "agent" => exp_agent(args)?,
         "learn" => exp_learn(args)?,
         "data-efficiency" => exp_data_efficiency(args)?,
-        _ => fail CliError { message: "unknown experiment $name (baselines|continual|jepa-views|sigreg-env|planning|memory-facts|hierarchy|vl-head|stream|decide|agent|learn|data-efficiency)" },
+        _ => fail CliError { message: "unknown experiment $name (baselines|continual|jepa-views|sigreg-env|planning|memory-facts|hierarchy|vl-head|stream|decide|decide-bpe|decide-calib|agent|learn|data-efficiency)" },
     }
 }
 

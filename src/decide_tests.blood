@@ -1,12 +1,12 @@
 namespace blooduck
 
 test "decide ranks memory-backed option first" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let mem = EpisodicMemory.new(100)
     let _ = mem.teach("the duck is named blooduck and lives on the cpu")
     let options: Vec<str> = ["blooduck", "zxqvkj"]
-    let dec = decide(m, mut mem, "the duck is named", options, 2.0, 0.05, 4.5)
+    let dec = decide(m, mut mem, "the duck is named", options, 2.0, 0.8, 0.05, 4.5)
     assert dec.ranked.len() == 2
     assert dec.ranked[0].option == "blooduck"
     assert dec.ranked[0].memory_score > 0.0
@@ -14,17 +14,17 @@ test "decide ranks memory-backed option first" {
 }
 
 test "decide abstains on identical options" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let mem = EpisodicMemory.new(100)
     let options: Vec<str> = ["same", "same"]
-    let dec = decide(m, mut mem, "context", options, 0.5, 0.05, 4.5)
+    let dec = decide(m, mut mem, "context", options, 0.5, 0.8, 0.05, 4.5)
     assert dec.abstain
     assert dec.margin < 0.05
 }
 
 test "option nll prefers trained continuation" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let adam = Adam.new(cfg.param_count())
     let data: Vec<u8> = []
@@ -36,4 +36,66 @@ test "option nll prefers trained continuation" {
     let (good, _t1) = option_nll(m, "to be or not to be", " that is the question.")
     let (bad, _t2) = option_nll(m, "to be or not to be", " zxqvkj wobble frumious.")
     assert good < bad
+}
+
+test "memory evidence only for stated option" {
+    let mem = EpisodicMemory.new(100)
+    let _ = mem.teach("geomind runs on the cpu and learns by streaming")
+    let (good, txt) = memory_evidence(mem, "geomind runs on the", " cpu", 0.8)
+    assert good > 0.8
+    assert txt.len() > 0
+    // topical episode that does not state the option = no evidence
+    let (bad, txt2) = memory_evidence(mem, "geomind runs on the", " moon", 0.8)
+    assert bad == 0.0
+    assert txt2.len() == 0
+}
+
+test "memory evidence scales and picks right entity" {
+    // 300 taught facts: evidence for the taught color is maximal
+    // (ratio 1 + 0.5). A wrong color stated only about OTHER entities
+    // still leaks ~0.80 raw evidence (shared the/is tokens plus name
+    // substring collisions like ada/ada1) — measured 2026-12-28, this
+    // leak is why the old 0.8 gate barely separated options. A gate
+    // of 1.0 must kill the leak while keeping the taught evidence.
+    // Guards the hoisted-IDF rewrite and the gate parameter.
+    let facts = make_facts(300, 1001)
+    let mem = EpisodicMemory.new(20000)
+    for i in 0u64..facts.len() { let _n = mem.teach(fact_view_a(facts[i])) }
+    let colors = COLORS.split(" ")
+    for i in 0u64..20 {
+        let wrong = colors[(i + 3) % colors.len()].clone()
+        let wrong2 = if wrong == facts[i].color { colors[(i + 4) % colors.len()].clone() } else { wrong }
+        let context = "the ${facts[i].name} is"
+        let (good, _t1) = memory_evidence(mem, context, facts[i].color, 1.0)
+        assert good > 1.49
+        let (leak, _t2) = memory_evidence(mem, context, wrong2, 0.0)
+        assert leak > 0.7
+        assert leak < 0.95
+        let (bad, _t3) = memory_evidence(mem, context, wrong2, 1.0)
+        assert bad == 0.0
+    }
+}
+
+test "memory evidence conflict cancels" {
+    // Correct + wrong episode for the same entity (update without
+    // supersede): both options get equal maximal evidence, so no
+    // memory weight can separate them — supersede is the fix, not w.
+    let mem = EpisodicMemory.new(100)
+    let _a = mem.teach("the ada is red and likes figs.")
+    let _b = mem.teach("the ada is blue and likes figs.")
+    let (red, _t1) = memory_evidence(mem, "the ada is", "red", 0.8)
+    let (blue, _t2) = memory_evidence(mem, "the ada is", "blue", 0.8)
+    assert red > 1.49
+    assert blue > 1.49
+    assert red - blue < 0.001
+    assert blue - red < 0.001
+}
+
+test "contains word respects entity boundaries" {
+    assert contains_word("the ada is red.", "ada")
+    assert !contains_word("the ada1 is blue.", "ada")
+    assert contains_word("the ada1 is blue.", "ada1")
+    assert contains_word("geomind runs on the cpu", " cpu")
+    assert !contains_word("the scarlet duck", "car")
+    assert contains_word("color=red, food=figs.", "red")
 }

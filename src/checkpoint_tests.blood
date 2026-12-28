@@ -2,7 +2,7 @@ namespace blooduck
 
 test "checkpoint round trip" {
     provide { std.sys.Host } {
-        let cfg = Config { d: 16, layers: 2, k: 8 }
+        let cfg = Config { d: 16, layers: 2, k: 8, vocab: 256 }
         let m = Model.new(cfg, 99)
         m.step = 12345
         let adam = Adam.new(cfg.param_count())

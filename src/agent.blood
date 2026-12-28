@@ -221,7 +221,7 @@ pub fn agent_turn_learn(mut m: Model, mut mem: EpisodicMemory, mut state: AgentS
             grounded = true
         }
     } else if action.tool == "decide.rank" {
-        let dec = decide(m, mut mem, action.slot_a, action.options.clone(), 1.5, 0.05, 4.5)
+        let dec = decide(m, mut mem, action.slot_a, action.options.clone(), 1.5, 0.8, 0.05, 4.5)
         if dec.abstain {
             status = "abstain"
             clarify = "Too close or out of distribution to call (${dec.reason}). Give more context or evidence."
@@ -372,6 +372,7 @@ pub fn cmd_agent(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
     if has_flag(args, "--no-learn") { state.learn_enabled = false }
 
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "agent")?
     let m = loaded.model
     let mem = try { EpisodicMemory.load(mem_path, 20000)? } catch {
         CheckpointError { .. } => EpisodicMemory.new(20000),
@@ -393,7 +394,7 @@ pub fn cmd_agent(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
         // first learn turn: snapshot pre-learning model as anchor + reset
         // backup, so drift is leashed and the whole thing is reversible.
         let existing_anchor = try { load_checkpoint(anchor_path)? } catch {
-            CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8 }, 0), adam: Adam.new(1), has_adam: false },
+            CheckpointError { .. } => Loaded { model: Model.new(Config { d: 8, layers: 1, k: 8, vocab: 256 }, 0), adam: Adam.new(1), has_adam: false },
         }
         if existing_anchor.model.cfg.param_count() == m.cfg.param_count() {
             anchor = existing_anchor.model.params.clone()

@@ -3,9 +3,15 @@
 /// layer inputs, no per-layer W_out, bounded tanh candidate. Flat parameter
 /// vector so Adam, checkpointing, anchor leash and plasticity ranges are trivial.
 ///
-/// Layout: embed[256*d] | per layer: Wz[d*d] bz[d] Wc[d*d] bc[d] gain[d]
-///         | head_gain[d] head[256*d] head_bias[256] | proj[k*d] proj_bias[k]
-/// The plastic range (top layer + head + proj) is contiguous at the end.
+/// Layout (vocab=256, legacy byte model): embed[256*d] | per layer:
+///   Wz[d*d] bz[d] Wc[d*d] bc[d] gain[d] | head_gain[d] head[256*d]
+///   head_bias[256] | proj[k*d] proj_bias[k]
+/// Layout (vocab>256, BPE model): embed[V*d] | layers | head_gain[d]
+///   head_bias[V] | proj[k*d] proj_bias[k], with the output head TIED to
+///   the embedding (logits[v] = dot(embed[v], hn) + head_bias[v]); head_off
+///   then aliases embed_off so matvec/matvec_bwd accumulate tied gradients
+///   into the embedding rows. The plastic range (top layer..end) is
+///   contiguous at the end in both layouts.
 namespace blooduck
 
 @derive(Copy)
@@ -13,19 +19,29 @@ pub struct Config {
     pub d: u64
     pub layers: u64
     pub k: u64
+    pub vocab: u64
 }
+
+pub fn Config.tied(c: Config) -> bool { c.vocab != 256 }
 
 pub fn Config.param_count(c: Config) -> u64 {
     let d = c.d
-    256 * d + c.layers * (2 * d * d + 3 * d) + d + 256 * d + 256 + c.k * d + c.k
+    let v = c.vocab
+    if c.tied() {
+        v * d + c.layers * (2 * d * d + 3 * d) + d + v + c.k * d + c.k
+    } else {
+        256 * d + c.layers * (2 * d * d + 3 * d) + d + 256 * d + 256 + c.k * d + c.k
+    }
 }
 
 pub fn Config.embed_off(c: Config) -> u64 { 0 }
-pub fn Config.layer_off(c: Config, l: u64) -> u64 { 256 * c.d + l * (2 * c.d * c.d + 3 * c.d) }
-pub fn Config.head_gain_off(c: Config) -> u64 { 256 * c.d + c.layers * (2 * c.d * c.d + 3 * c.d) }
-pub fn Config.head_off(c: Config) -> u64 { c.head_gain_off() + c.d }
-pub fn Config.head_bias_off(c: Config) -> u64 { c.head_off() + 256 * c.d }
-pub fn Config.proj_off(c: Config) -> u64 { c.head_bias_off() + 256 }
+pub fn Config.layer_off(c: Config, l: u64) -> u64 { c.vocab * c.d + l * (2 * c.d * c.d + 3 * c.d) }
+pub fn Config.head_gain_off(c: Config) -> u64 { c.vocab * c.d + c.layers * (2 * c.d * c.d + 3 * c.d) }
+pub fn Config.head_off(c: Config) -> u64 { if c.tied() { 0 } else { c.head_gain_off() + c.d } }
+pub fn Config.head_bias_off(c: Config) -> u64 {
+    if c.tied() { c.head_gain_off() + c.d } else { c.head_off() + 256 * c.d }
+}
+pub fn Config.proj_off(c: Config) -> u64 { c.head_bias_off() + c.vocab }
 pub fn Config.proj_bias_off(c: Config) -> u64 { c.proj_off() + c.k * c.d }
 /// Start of the plastic range: top layer through the end.
 pub fn Config.plastic_off(c: Config) -> u64 { c.layer_off(c.layers - 1) }
@@ -41,7 +57,7 @@ pub fn Model.new(cfg: Config, seed: u64) -> Model {
     let p = zeros(cfg.param_count())
     let d = cfg.d
     let sd_embed = 0.08f32
-    for i in 0u64..(256 * d) { p[i] = rng.normal_f32() * sd_embed }
+    for i in 0u64..(cfg.vocab * d) { p[i] = rng.normal_f32() * sd_embed }
     for l in 0u64..cfg.layers {
         let off = cfg.layer_off(l)
         let sd = std.f32.sqrt(1.0f32 / d.to_f32())
@@ -52,9 +68,14 @@ pub fn Model.new(cfg: Config, seed: u64) -> Model {
         for i in 0u64..d { p[off + 2 * d * d + 2 * d + i] = 1.0f32 }
     }
     let hg = cfg.head_gain_off()
-    for i in 0u64..d { p[hg + i] = 1.0f32 }
-    let sd_head = std.f32.sqrt(1.0f32 / d.to_f32()) * 0.5f32
-    for i in 0u64..(256 * d) { p[cfg.head_off() + i] = rng.normal_f32() * sd_head }
+    // Tied head: embed rows double as logits weights (sd 0.08), so scale
+    // hn down at init to keep initial logit sd ~0.5 like the byte head.
+    let hg_init = if cfg.tied() { 0.35f32 } else { 1.0f32 }
+    for i in 0u64..d { p[hg + i] = hg_init }
+    if !cfg.tied() {
+        let sd_head = std.f32.sqrt(1.0f32 / d.to_f32()) * 0.5f32
+        for i in 0u64..(256 * d) { p[cfg.head_off() + i] = rng.normal_f32() * sd_head }
+    }
     let sd_proj = std.f32.sqrt(1.0f32 / d.to_f32())
     for i in 0u64..(cfg.k * d) { p[cfg.proj_off() + i] = rng.normal_f32() * sd_proj }
     Model { cfg: cfg, params: p, step: 0 }
@@ -77,7 +98,7 @@ pub struct Cache {
 
 /// Forward over inputs[0..T], targets[0..T] (next-byte). h_init is L*d (zeros if empty).
 /// Returns cache with mean cross-entropy loss in nats/byte.
-pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Cache {
+pub fn Model.forward_tok(m: Model, inputs: [u64], targets: [u64], h_init: [f32]) -> Cache {
     let cfg = m.cfg
     let d = cfg.d
     let layers = cfg.layers
@@ -86,9 +107,9 @@ pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Ca
         t: t,
         u: zeros(t * layers * d), un: zeros(t * layers * d), r: zeros(t * layers),
         z: zeros(t * layers * d), cand: zeros(t * layers * d), h: zeros(t * layers * d),
-        hn: zeros(t * d), r_head: zeros(t), probs: zeros(t * 256), loss: 0.0,
+        hn: zeros(t * d), r_head: zeros(t), probs: zeros(t * cfg.vocab), loss: 0.0,
     }
-    let logits = zeros(256)
+    let logits = zeros(cfg.vocab)
     let az = zeros(d)
     let ac = zeros(d)
     let total_loss = 0.0f64
@@ -97,7 +118,7 @@ pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Ca
             let off = cfg.layer_off(l)
             let slot = (tt * layers + l) * d
             if l == 0 {
-                let eoff = inputs[tt].to_u64() * d
+                let eoff = inputs[tt] * d
                 for i in 0u64..d { cache.u[slot + i] = m.params[eoff + i] }
             } else {
                 let prev = (tt * layers + l - 1) * d
@@ -121,17 +142,17 @@ pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Ca
         }
         let hslot = (tt * layers + layers - 1) * d
         cache.r_head[tt] = rmsnorm(cache.h, hslot, m.params, cfg.head_gain_off(), d, mut cache.hn, tt * d)
-        matvec(m.params, cfg.head_off(), 256, d, cache.hn, tt * d, m.params, cfg.head_bias_off(), mut logits, 0)
+        matvec(m.params, cfg.head_off(), cfg.vocab, d, cache.hn, tt * d, m.params, cfg.head_bias_off(), mut logits, 0)
         let mx = logits[0]
-        for i in 1u64..256 { if logits[i] > mx { mx = logits[i] } }
+        for i in 1u64..cfg.vocab { if logits[i] > mx { mx = logits[i] } }
         let sum = 0.0f64
-        for i in 0u64..256 {
+        for i in 0u64..cfg.vocab {
             let e = std.f64.exp((logits[i] - mx).to_f64())
-            cache.probs[tt * 256 + i] = e.to_f32()
+            cache.probs[tt * cfg.vocab + i] = e.to_f32()
             sum += e
         }
-        for i in 0u64..256 { cache.probs[tt * 256 + i] = (cache.probs[tt * 256 + i].to_f64() / sum).to_f32() }
-        let p_target = cache.probs[tt * 256 + targets[tt].to_u64()].to_f64()
+        for i in 0u64..cfg.vocab { cache.probs[tt * cfg.vocab + i] = (cache.probs[tt * cfg.vocab + i].to_f64() / sum).to_f32() }
+        let p_target = cache.probs[tt * cfg.vocab + targets[tt]].to_f64()
         total_loss += -std.f64.ln(std.f64.max(p_target, 1.0e-12))
     }
     cache.loss = if t > 0 { total_loss / t.to_f64() } else { 0.0 }
@@ -141,12 +162,12 @@ pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Ca
 /// Backward: accumulate gradients into grads (same layout as params).
 /// dh_extra: optional T*d extra gradient on top-layer h (JEPA path); empty = none.
 /// Loss gradient is mean-CE (1/T scaling), matching Cache.loss.
-pub fn Model.backward(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>) {
-    m.backward_scaled(cache, inputs, targets, h_init, dh_extra, mut grads, 1.0f32)
+pub fn Model.backward_tok(m: Model, cache: Cache, inputs: [u64], targets: [u64], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>) {
+    m.backward_scaled_tok(cache, inputs, targets, h_init, dh_extra, mut grads, 1.0f32)
 }
 
 /// Backward with CE term scaled (0 = latent-gradient only, for JEPA view B).
-pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>, ce_scale: f32) {
+pub fn Model.backward_scaled_tok(m: Model, cache: Cache, inputs: [u64], targets: [u64], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>, ce_scale: f32) {
     let cfg = m.cfg
     let d = cfg.d
     let layers = cfg.layers
@@ -154,7 +175,7 @@ pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8]
     if t == 0 { return }
     let inv_t = (1.0 / t.to_f64()).to_f32() * ce_scale
     let dh_next = zeros(layers * d)
-    let dlogits = zeros(256)
+    let dlogits = zeros(cfg.vocab)
     let dhn = zeros(d)
     let dh_head = zeros(d)
     let du_above = zeros(d)
@@ -166,10 +187,10 @@ pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8]
     let tt = t
     while tt > 0 {
         tt -= 1
-        for i in 0u64..256 { dlogits[i] = cache.probs[tt * 256 + i] * inv_t }
-        dlogits[targets[tt].to_u64()] -= inv_t
+        for i in 0u64..cfg.vocab { dlogits[i] = cache.probs[tt * cfg.vocab + i] * inv_t }
+        dlogits[targets[tt]] -= inv_t
         for i in 0u64..d { dhn[i] = 0.0f32 }
-        matvec_bwd(m.params, cfg.head_off(), 256, d, cache.hn, tt * d, dlogits, 0, mut grads, cfg.head_bias_off(), mut dhn, 0)
+        matvec_bwd(m.params, cfg.head_off(), cfg.vocab, d, cache.hn, tt * d, dlogits, 0, mut grads, cfg.head_bias_off(), mut dhn, 0)
         let hslot = (tt * layers + layers - 1) * d
         rmsnorm_bwd(cache.h, hslot, m.params, cfg.head_gain_off(), d, cache.r_head[tt], dhn, 0, mut grads, mut dh_head, 0)
         let l = layers
@@ -206,7 +227,7 @@ pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8]
             matvec_bwd(m.params, off + d * d + d, d, d, cache.un, slot, dac, 0, mut grads, off + 2 * d * d + d, mut dun, 0)
             rmsnorm_bwd(cache.u, slot, m.params, off + 2 * d * d + 2 * d, d, cache.r[tt * layers + l], dun, 0, mut grads, mut du, 0)
             if l == 0 {
-                let eoff = inputs[tt].to_u64() * d
+                let eoff = inputs[tt] * d
                 for i in 0u64..d { grads[eoff + i] += du[i] }
             } else {
                 for i in 0u64..d { du_above[i] = du[i] }
@@ -216,7 +237,7 @@ pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8]
 }
 
 /// One streaming step: state is L*d, updated in place; returns logits (256).
-pub fn Model.step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
+pub fn Model.step_tok(m: Model, token: u64, mut state: Vec<f32>) -> Vec<f32> {
     let cfg = m.cfg
     let d = cfg.d
     let u = zeros(d)
@@ -224,7 +245,7 @@ pub fn Model.step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
     let az = zeros(d)
     let ac = zeros(d)
     let inp = zeros(d)
-    for i in 0u64..d { inp[i] = m.params[byte.to_u64() * d + i] }
+    for i in 0u64..d { inp[i] = m.params[token * d + i] }
     for l in 0u64..cfg.layers {
         let off = cfg.layer_off(l)
         for i in 0u64..d { u[i] = inp[i] }
@@ -240,9 +261,38 @@ pub fn Model.step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
     }
     let hn = zeros(d)
     let _rh = rmsnorm(state, (cfg.layers - 1) * d, m.params, cfg.head_gain_off(), d, mut hn, 0)
-    let logits = zeros(256)
-    matvec(m.params, cfg.head_off(), 256, d, hn, 0, m.params, cfg.head_bias_off(), mut logits, 0)
+    let logits = zeros(cfg.vocab)
+    matvec(m.params, cfg.head_off(), cfg.vocab, d, hn, 0, m.params, cfg.head_bias_off(), mut logits, 0)
     logits
+}
+
+/// Byte-model wrappers (vocab=256): convert bytes to token ids.
+pub fn Model.forward(m: Model, inputs: [u8], targets: [u8], h_init: [f32]) -> Cache {
+    let ins: Vec<u64> = []
+    let tgs: Vec<u64> = []
+    for i in 0u64..inputs.len() { ins.push(inputs[i].to_u64()) }
+    for i in 0u64..targets.len() { tgs.push(targets[i].to_u64()) }
+    m.forward_tok(ins, tgs, h_init)
+}
+
+pub fn Model.backward(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>) {
+    let ins: Vec<u64> = []
+    let tgs: Vec<u64> = []
+    for i in 0u64..inputs.len() { ins.push(inputs[i].to_u64()) }
+    for i in 0u64..targets.len() { tgs.push(targets[i].to_u64()) }
+    m.backward_tok(cache, ins, tgs, h_init, dh_extra, mut grads)
+}
+
+pub fn Model.backward_scaled(m: Model, cache: Cache, inputs: [u8], targets: [u8], h_init: [f32], dh_extra: [f32], mut grads: Vec<f32>, ce_scale: f32) {
+    let ins: Vec<u64> = []
+    let tgs: Vec<u64> = []
+    for i in 0u64..inputs.len() { ins.push(inputs[i].to_u64()) }
+    for i in 0u64..targets.len() { tgs.push(targets[i].to_u64()) }
+    m.backward_scaled_tok(cache, ins, tgs, h_init, dh_extra, mut grads, ce_scale)
+}
+
+pub fn Model.step(m: Model, byte: u8, mut state: Vec<f32>) -> Vec<f32> {
+    m.step_tok(byte.to_u64(), mut state)
 }
 
 /// Chunk latent: proj(mean of top-layer h over the cache) -> k-dim.

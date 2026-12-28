@@ -289,6 +289,7 @@ pub fn cmd_stream(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
     if chunk_size < seq + 1 { fail CliError { message: "--chunk must exceed --seq" } }
 
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "stream")?
     let m = loaded.model
     let adam = loaded.adam
 

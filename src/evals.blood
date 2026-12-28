@@ -116,7 +116,7 @@ priv fn exp_decide(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliE
         let bad = lossy(held.slice(wrong_start + 64, wrong_start + 96))
         let options: Vec<str> = if i % 2 == 0 { [good.clone(), bad.clone()] } else { [bad.clone(), good.clone()] }
         let t0 = std.perf.now_ns()
-        let dec = decide(m, mut mem_empty, context, options, 0.0, 0.05, 4.5)
+        let dec = decide(m, mut mem_empty, context, options, 0.0, 0.8, 0.05, 4.5)
         lat_ms.push((std.perf.now_ns() - t0).to_f64() / 1.0e6)
         if dec.abstain { abstained += 1 }
         if dec.ranked[0].option == good { correct += 1 }
@@ -152,15 +152,234 @@ priv fn exp_decide(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliE
             [wrong2.clone(), facts[i].color.clone()]
         }
         let context = "the ${facts[i].name} is"
-        let dec_mem = decide(m, mut mem, context, options.clone(), 1.5, 0.05, 4.5)
+        let dec_mem = decide(m, mut mem, context, options.clone(), 1.5, 0.8, 0.05, 4.5)
         if dec_mem.ranked[0].option == facts[i].color { fact_with += 1 }
         let mem2 = EpisodicMemory.new(10)
-        let dec_no = decide(m, mut mem2, context, options, 0.0, 0.05, 4.5)
+        let dec_no = decide(m, mut mem2, context, options, 0.0, 0.8, 0.05, 4.5)
         if dec_no.ranked[0].option == facts[i].color { fact_without += 1 }
     }
 
     let json = "{\"experiment\":\"decide\",\"seed\":$seed,\"continuation_pairs\":$n_pairs,\"model_correct\":$correct,\"unigram_correct\":$uni_correct,\"random_expected\":${n_pairs / 2},\"abstained\":$abstained,\"latency_ms_p50\":${fmt_f64(percentile(lat_ms, 0.5), 1)},\"latency_ms_p95\":${fmt_f64(percentile(lat_ms, 0.95), 1)},\"fact_pairs\":50,\"fact_correct_with_memory\":$fact_with,\"fact_correct_without_memory\":$fact_without,\"note\":\"continuation = true next 32 held-out bytes vs 32 bytes from elsewhere, 64-byte context; fact = taught color vs wrong color\"}"
     write_result("decide", json)?
+}
+
+/// BPE decide benchmark: same fact-choice protocol as exp_decide (50
+/// taught facts, correct vs wrong color, with vs without episodic
+/// memory) on the BPE checkpoint, plus held-out continuation ranking
+/// (true next 32 bytes vs 32 bytes from elsewhere, 64-byte context)
+/// on the BabyLM held-out file. Memory = retrieval grounding, kept
+/// separate from model NLL in the JSON.
+priv fn exp_decide_bpe(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let seed = flag_u64(args, "--seed", 42)
+    let n_pairs = flag_u64(args, "--pairs", 60)
+    let path = flag(args, "--model", "models/blooduck-bpe.bin")
+    let bpe_path = flag(args, "--bpe", "models/bpe2048.txt")
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let bpe = load_bpe_or_fail(bpe_path)?
+    require_bpe_vocab(m, bpe, "experiment decide-bpe")?
+    let enc = BpeEncoder.new(bpe)
+
+    // held-out continuation ranking, no memory
+    let held = read_data("data/babylm/babylm-heldout.txt")?
+    let correct = 0u64
+    let abstained = 0u64
+    let lat_ms: Vec<f64> = []
+    let mem_empty = EpisodicMemory.new(10)
+    for i in 0u64..n_pairs {
+        let start = i * 1500
+        if start + 96 >= held.len() { break }
+        let context = lossy(held.slice(start, start + 64))
+        let good = lossy(held.slice(start + 64, start + 96))
+        let wrong_start = (start + 5000) % (held.len() - 96)
+        let bad = lossy(held.slice(wrong_start + 64, wrong_start + 96))
+        let options: Vec<str> = if i % 2 == 0 { [good.clone(), bad.clone()] } else { [bad.clone(), good.clone()] }
+        let t0 = std.perf.now_ns()
+        let dec = decide_bpe(m, mut enc, mem_empty, context, options, 0.0, 0.8, 0.05, 4.5)
+        lat_ms.push((std.perf.now_ns() - t0).to_f64() / 1.0e6)
+        if dec.abstain { abstained += 1 }
+        if dec.ranked[0].option == good { correct += 1 }
+    }
+    sort_f64(mut lat_ms)
+
+    // fact choice after teach, with vs without memory (identical to byte)
+    let facts = make_facts(50, seed)
+    let mem = EpisodicMemory.new(20000)
+    for i in 0u64..facts.len() { let _n = mem.teach(fact_view_a(facts[i])) }
+    let colors = COLORS.split(" ")
+    let fact_with = 0u64
+    let fact_without = 0u64
+    let fact_abstain_with = 0u64
+    for i in 0u64..facts.len() {
+        let wrong = colors[(i + 3) % colors.len()].clone()
+        let wrong2 = if wrong == facts[i].color { colors[(i + 4) % colors.len()].clone() } else { wrong }
+        let options: Vec<str> = if i % 2 == 0 {
+            [facts[i].color.clone(), wrong2.clone()]
+        } else {
+            [wrong2.clone(), facts[i].color.clone()]
+        }
+        let context = "the ${facts[i].name} is"
+        let dec_mem = decide_bpe(m, mut enc, mem, context, options.clone(), 1.5, 0.8, 0.05, 4.5)
+        if dec_mem.ranked[0].option == facts[i].color { fact_with += 1 }
+        if dec_mem.abstain { fact_abstain_with += 1 }
+        let mem2 = EpisodicMemory.new(10)
+        let dec_no = decide_bpe(m, mut enc, mem2, context, options, 0.0, 0.8, 0.05, 4.5)
+        if dec_no.ranked[0].option == facts[i].color { fact_without += 1 }
+    }
+
+    let json = "{\"experiment\":\"decide_bpe\",\"seed\":$seed,\"model\":\"$path\",\"vocab\":${m.cfg.vocab},\"continuation_pairs\":$n_pairs,\"continuation_correct\":$correct,\"random_expected\":${n_pairs / 2},\"continuation_abstained\":$abstained,\"latency_ms_p50\":${fmt_f64(percentile(lat_ms, 0.5), 1)},\"latency_ms_p95\":${fmt_f64(percentile(lat_ms, 0.95), 1)},\"fact_pairs\":50,\"fact_correct_with_memory\":$fact_with,\"fact_correct_without_memory\":$fact_without,\"fact_abstained_with_memory\":$fact_abstain_with,\"note\":\"continuation = true next 32 held-out bytes vs 32 bytes from elsewhere, 64-byte context, BabyLM held-out; fact = taught color vs wrong color, memory is retrieval grounding not weight learning\"}"
+    write_result("decide_bpe", json)?
+}
+
+/// One calibration row: everything needed to re-score a fact query at
+/// any memory weight, since score = -nll + w * evidence is linear in w.
+/// NLLs are weight-independent; evidence is computed once per memory
+/// condition (taught = correct episode present, stale = only a wrong
+/// episode for the same entity, conflict = both, i.e. an update that
+/// never superseded the old episode).
+priv struct CalibRow {
+    pub nll_good: f64
+    pub nll_bad: f64
+    pub ev_good_taught: f64
+    pub ev_bad_taught: f64
+    pub ev_good_stale: f64
+    pub ev_bad_stale: f64
+    pub ev_good_conf: f64
+    pub ev_bad_conf: f64
+}
+
+priv fn calib_rows(m: Model, mut enc: BpeEncoder, n: u64, seed: u64) -> Vec<CalibRow> {
+    let facts = make_facts(n, seed)
+    let colors = COLORS.split(" ")
+    let wrongs: Vec<str> = []
+    for i in 0u64..facts.len() {
+        let wrong = colors[(i + 3) % colors.len()].clone()
+        wrongs.push(if wrong == facts[i].color { colors[(i + 4) % colors.len()].clone() } else { wrong })
+    }
+    let mem_taught = EpisodicMemory.new(20000)
+    let mem_stale = EpisodicMemory.new(20000)
+    let mem_conf = EpisodicMemory.new(20000)
+    for i in 0u64..facts.len() {
+        let _a = mem_taught.teach(fact_view_a(facts[i]))
+        let _b = mem_stale.teach("the ${facts[i].name} is ${wrongs[i]} and likes ${facts[i].food}.")
+        let _c = mem_conf.teach(fact_view_a(facts[i]))
+        let _d = mem_conf.teach("the ${facts[i].name} is ${wrongs[i]} and likes ${facts[i].food}.")
+    }
+    let rows: Vec<CalibRow> = []
+    for i in 0u64..facts.len() {
+        let context = "the ${facts[i].name} is"
+        let (nll_good, _tg) = option_nll_bpe(m, mut enc, context, facts[i].color)
+        let (nll_bad, _tb) = option_nll_bpe(m, mut enc, context, wrongs[i])
+        let (eg_t, _x1) = memory_evidence(mem_taught, context, facts[i].color, 0.0)
+        let (eb_t, _x2) = memory_evidence(mem_taught, context, wrongs[i], 0.0)
+        let (eg_s, _x3) = memory_evidence(mem_stale, context, facts[i].color, 0.0)
+        let (eb_s, _x4) = memory_evidence(mem_stale, context, wrongs[i], 0.0)
+        let (eg_c, _x5) = memory_evidence(mem_conf, context, facts[i].color, 0.0)
+        let (eb_c, _x6) = memory_evidence(mem_conf, context, wrongs[i], 0.0)
+        rows.push(CalibRow {
+            nll_good: nll_good, nll_bad: nll_bad,
+            ev_good_taught: eg_t, ev_bad_taught: eb_t,
+            ev_good_stale: eg_s, ev_bad_stale: eb_s,
+            ev_good_conf: eg_c, ev_bad_conf: eb_c,
+        })
+    }
+    rows
+}
+
+/// (correct, abstained) at weight w and evidence gate for one
+/// condition: 0 taught, 1 stale, 2 conflict. Rows hold RAW evidence
+/// (gate 0.0); the gate is applied here. Correct = correct option
+/// ranked first (the existing decide-bpe protocol); abstain = margin
+/// below 0.05.
+priv fn calib_score(rows: Vec<CalibRow>, w: f64, gate: f64, cond: u64) -> (u64, u64) {
+    let correct = 0u64
+    let abstained = 0u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let raw_good = if cond == 0 { r.ev_good_taught } else if cond == 1 { r.ev_good_stale } else { r.ev_good_conf }
+        let raw_bad = if cond == 0 { r.ev_bad_taught } else if cond == 1 { r.ev_bad_stale } else { r.ev_bad_conf }
+        let ev_good = if raw_good >= gate { raw_good } else { 0.0 }
+        let ev_bad = if raw_bad >= gate { raw_bad } else { 0.0 }
+        let diff = (-r.nll_good + w * ev_good) - (-r.nll_bad + w * ev_bad)
+        if diff > 0.0 { correct += 1 }
+        if diff < 0.05 && diff > -0.05 { abstained += 1 }
+    }
+    (correct, abstained)
+}
+
+/// Memory-weight calibration for decide-bpe. Motivation (measured
+/// 2026-12-28): as the BPE stream sharpened the model prior
+/// (12.06MB -> 16.78MB, held-out 1.3634 -> 1.3032 nats/byte), taught
+/// fact choice at the fixed default weight 1.5 FELL 47/50 -> 44/50.
+/// Question: what (weight, gate) restores grounding, and what does it
+/// cost when memory is stale or conflicted? The gate matters because
+/// a wrong option stated about other entities leaks ~0.80 raw
+/// evidence past the old 0.8 gate (shared tokens + name substrings),
+/// so the effective evidence gap was ~0.7, not 1.5. Protocol: sweep
+/// w x gate on a dev fact set (seed 1001), pick by a pre-registered
+/// rule (smallest w, then smallest gate, within 0.5pp of the best dev
+/// taught accuracy), then evaluate that pair and the old (1.5, 0.8)
+/// once on a disjoint test fact set (seed 2002). Synthetic facts;
+/// memory is retrieval grounding, not weight learning.
+priv fn exp_decide_calib(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let n = flag_u64(args, "--n", 300)
+    let path = flag(args, "--model", "models/blooduck-bpe.bin")
+    let bpe_path = flag(args, "--bpe", "models/bpe2048.txt")
+    let tag = flag(args, "--tag", "current")
+    let loaded = load_or_fail(path)?
+    let m = loaded.model
+    let bpe = load_bpe_or_fail(bpe_path)?
+    require_bpe_vocab(m, bpe, "experiment decide-calib")?
+    let enc = BpeEncoder.new(bpe)
+    let t0 = std.perf.now_ns()
+    let dev_rows = calib_rows(m, mut enc, n, 1001)
+    let test_rows = calib_rows(m, mut enc, n, 2002)
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let grid: Vec<f64> = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 10.0]
+    let gates: Vec<f64> = [0.8, 0.9, 1.0, 1.1, 1.25]
+    // dev sweep + pre-registered selection rule
+    let best_dev = 0u64
+    for g in 0u64..grid.len() {
+        for h in 0u64..gates.len() {
+            let (c, _a) = calib_score(dev_rows, grid[g], gates[h], 0)
+            if c > best_dev { best_dev = c }
+        }
+    }
+    let w_star = grid[grid.len() - 1]
+    let gate_star = gates[gates.len() - 1]
+    let picked = false
+    for g in 0u64..grid.len() {
+        if picked { break }
+        for h in 0u64..gates.len() {
+            let (c, _a) = calib_score(dev_rows, grid[g], gates[h], 0)
+            if c.to_f64() >= best_dev.to_f64() - 0.005 * n.to_f64() {
+                w_star = grid[g]
+                gate_star = gates[h]
+                picked = true
+                break
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for g in 0u64..grid.len() {
+        for h in 0u64..gates.len() {
+            let (ct, at) = calib_score(dev_rows, grid[g], gates[h], 0)
+            let (cs, _as) = calib_score(dev_rows, grid[g], gates[h], 1)
+            let (cc, _ac) = calib_score(dev_rows, grid[g], gates[h], 2)
+            parts.push("{\"w\":${fmt_f64(grid[g], 2)},\"gate\":${fmt_f64(gates[h], 2)},\"dev_taught\":$ct,\"dev_taught_abstain\":$at,\"dev_stale\":$cs,\"dev_conflict\":$cc}")
+        }
+    }
+    let sweep = std.text.join(parts, ",")
+    let (tt_star, ta_star) = calib_score(test_rows, w_star, gate_star, 0)
+    let (ts_star, _x) = calib_score(test_rows, w_star, gate_star, 1)
+    let (tc_star, _y) = calib_score(test_rows, w_star, gate_star, 2)
+    let (tt_old, ta_old) = calib_score(test_rows, 1.5, 0.8, 0)
+    let (ts_old, _x2) = calib_score(test_rows, 1.5, 0.8, 1)
+    let (tc_old, _y2) = calib_score(test_rows, 1.5, 0.8, 2)
+    let (tt_gateonly, _x3) = calib_score(test_rows, 1.5, gate_star, 0)
+    let (tt_zero, _z) = calib_score(test_rows, 0.0, 0.8, 0)
+    let json = "{\"experiment\":\"decide_calib\",\"tag\":\"$tag\",\"model\":\"$path\",\"n_per_split\":$n,\"dev_seed\":1001,\"test_seed\":2002,\"secs\":${fmt_f64(secs, 1)},\"w_star\":${fmt_f64(w_star, 2)},\"gate_star\":${fmt_f64(gate_star, 2)},\"selection\":\"smallest w then smallest gate within 0.5pp of best dev taught\",\"test_at_star\":{\"taught\":$tt_star,\"taught_abstain\":$ta_star,\"stale\":$ts_star,\"conflict\":$tc_star},\"test_at_old_1.5_0.8\":{\"taught\":$tt_old,\"taught_abstain\":$ta_old,\"stale\":$ts_old,\"conflict\":$tc_old},\"test_gate_only_1.5\":{\"taught\":$tt_gateonly},\"test_no_memory_taught\":$tt_zero,\"dev_sweep\":[$sweep],\"note\":\"synthetic taught-color facts, full memory taught; stale = only wrong episode present, conflict = correct+wrong episodes (no supersede); memory is retrieval grounding not weight learning\"}"
+    write_result("decide_calib_$tag", json)?
 }
 
 /// Agent benchmark: scripted turns with known intent/tool/slot/abstention.
@@ -244,7 +463,7 @@ priv fn exp_data_efficiency(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fai
     let max_bytes = flag_u64(args, "--max-bytes", 524288)
     let mix = read_data("data/babylm/babylm-mix.txt")?
     let held = read_data("data/babylm/babylm-heldout.txt")?
-    let cfg = Config { d: 320, layers: 4, k: 128 }
+    let cfg = Config { d: 320, layers: 4, k: 128, vocab: 256 }
     let budgets: Vec<u64> = [131072, 262144, 524288]
     let arms: Vec<str> = []
     for arm in 0u64..2 {

@@ -5,7 +5,7 @@ test "learn steps are hard-bounded" {
     assert learn_bounded_steps(4) == 4
     assert learn_bounded_steps(1000000) == LEARN_MAX_STEPS
     // even with a huge request, a turn never exceeds the cap
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let anchor = m.params.clone()
     let lc = LearnConfig.off()
@@ -19,7 +19,7 @@ test "learn steps are hard-bounded" {
 }
 
 test "learn off by default and surprise gate skips" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let before = m.params.clone()
     let anchor = m.params.clone()
@@ -37,7 +37,7 @@ test "learn off by default and surprise gate skips" {
 }
 
 test "learn probe guard rolls back damaging turn" {
-    let cfg = Config { d: 32, layers: 2, k: 16 }
+    let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
     let m = Model.new(cfg, 42)
     let before = m.params.clone()
     let anchor = m.params.clone()
@@ -57,7 +57,7 @@ test "learn probe guard rolls back damaging turn" {
 
 test "learn persists across restart and state round-trips" {
     provide { std.sys.MemFs } {
-        let cfg = Config { d: 32, layers: 2, k: 16 }
+        let cfg = Config { d: 32, layers: 2, k: 16, vocab: 256 }
         let m = Model.new(cfg, 42)
         let anchor = m.params.clone()
         let mem = EpisodicMemory.new(100)

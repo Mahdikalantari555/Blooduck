@@ -340,3 +340,416 @@ Checkpoints: BDUK1 unchanged and still default (Adam state, resume);
 BTNS1 via `./blooduck convert --model in.bin --out out.btns`,
 load_checkpoint auto-detects BTNS1 (1.4MB vs 4.0MB for Phase 1 model,
 no Adam state). Trained checkpoints untouched.
+
+## BabyLM stream continuation (2026-12-27, daily run 1)
+
+Continued the resumable stream from offset 2,097,152 for another
+2,097,152 bytes of mix (2,093,056 counted bytes; total seen
+4,186,112, ~7.9% of the 53.3MB mix). Config unchanged: d320 L4 k128
+minGRU (no transformer), seq 128, batch 8, lr0 0.0015 with inverse-sqrt
+decay on cumulative bytes_seen (actual lr 0.000853 → 0.000663),
+32KB reservoir replay, eval guard on held-out tail slice, checkpoint
+every 4 chunks. `blood check` ok, `blood test --release` 37/37 before
+training. Log: `results/stream-babylm-20261227.log`; summary JSON:
+`results/babylm-stream-20261227.json`.
+
+- Held-out (last-2%-per-file tail, 500 windows, identical eval to
+  2026-12-26): **1.9674 → 1.7823 nats/byte** (−0.185), bpb
+  2.838 → 2.571, perplexity 7.15 → 5.94. Train loss EMA
+  1.722 → 1.546. Eval-guard slice (60 windows): 1.7085 → 1.5714
+  (best in-run 1.5386 at chunk 62 resume point; guard slice is noisy
+  across source blocks). 0 rollbacks, 0 skipped.
+- Throughput ~1,087 byte/s (main run); remaining ~49.1MB of mix
+  ≈ 12.5h at this rate, ~24 more 2MiB daily runs for one full pass.
+- Interruption: the main stream process received SIGTERM at chunk
+  62/64 (1,855s); chunks 61–62 in-memory updates were lost, but the
+  chunk-60 checkpoint + state file were intact and the last 4 chunks
+  resumed from offset 3,932,160 and completed. Caveat: reservoir is
+  not persisted, so the first chunk after each resume (61, 63) ran
+  with replay=0. Pre-run backup kept at
+  `models/blooduck-babylm-20261226.bin.bak`.
+- Verbatim samples after (seed 7, 200 bytes, not cherry-picked):
+  - temp 0.5 "Hello, how are you?" → "And I going to the part we were
+    and we going to so a little brought what it is the George. The
+    boys and the worked at he could be not a little cally…"
+  - temp 0.5 "What is your name?" → "*MOT:\toh are you put it was an a
+    long and a little bird could be in the other police of the
+    words? *CHI:\tthey don't want some of working a part…"
+  Honest read: word shapes and dialogue format keep improving with
+  bytes; semantics still incoherent, questions not answered. Byte
+  level + 4.2MB seen is the binding constraint; BPE and/or throughput
+  work are the levers, JEPA-aux small-data benefit remains unproven
+  (unchanged by this run — CE-only stream).
+
+## BPE tokenizer increment (2026-12-27, autonomy run)
+
+Byte-level BPE implemented entirely in Blood (`src/bpe.blood`,
+`src/bpe_stream.blood`, tests `src/bpe_tests.blood`): vocab 2048
+(256 raw byte ids = byte-fallback for Persian/any script + 1792
+merges), merges never cross space/newline chunk boundaries,
+deterministic training (word-frequency weighted, tie-break smallest
+pair), tied embedding/output head, BDUK2 checkpoint (BDUK1 byte
+models unchanged). CLI: `bpe-train`, `stream-bpe`, `generate-bpe`,
+`decide-bpe`. `blood check` ok, `blood test --release` 40/40
+(round-trip incl. Persian fallback, tied-head gradcheck, BDUK2
+round-trip added). LOC 8,125, binary 964KB. Byte BabyLM checkpoint
+untouched as fallback; byte-only commands (generate/decide/agent/
+stream) must not be pointed at vocab!=256 models yet.
+
+Tokenizer: merges trained on first 1MiB of BabyLM mix in 4.36s,
+3.08 bytes/token on that sample; on held-out 3.415 bytes/token
+(500 token-windows). Model d320 L4 k128 vocab2048 tied =
+**1,521,856 params** (byte model 1,028,544).
+
+JEPA-aux retest at lower weight (same init, 512KB, lr0 0.002,
+held-out 200 windows): CE-only **1.9327** nats/byte at 2,337 B/s vs
+CE+JEPA-aux 0.02/SIGReg 0.005 **1.9376** at 1,338 B/s. Still
+slightly worse and 1.75x slower — negative stands; main run CE-only.
+Logs: `results/bpe-jepa-retest-{ce,aux}.log`.
+
+Main run: streamed 8,388,608 bytes from scratch (2x the byte
+model's 4,186,112 seen; ~15.7% of mix), 2,830,336 tokens, 2,764
+updates, seq128 batch8, lr0 0.002 inverse-sqrt decay (decay-bytes
+2M), reservoir replay, checkpoint every 2 chunks, 0 rollbacks,
+4,082s. Throughput **2,055 bytes/s / 693 tokens/s** vs byte model
+~1,087 B/s (1.89x). Held-out (first 1MiB of held-out file, 500
+token-windows ~218KB coverage; byte model's 1.7823 was 500
+byte-windows of held-out tail — same file, not identical slice):
+**2.2731 -> 1.4801 nats/byte** (5.0547 nats/token, bpb 2.136,
+byte-ppl 4.39) vs byte model 1.7823 at half the data. Resumable:
+`models/blooduck-bpe.bin` + `models/bpe.state` offset 8,388,608;
+log `results/stream-bpe-20261227.log`.
+
+Verbatim samples (seed 7, 60 tokens, not cherry-picked):
+- temp 0.5 "Hello, how are you?" -> "ing Bood Slarseties, so we did
+  you going to be to like the mitle out to the A send and I have to
+  be a lot of the orty recouth, but we are to be a pagut to the s"
+- temp 0.5 "What is your name?" -> "y Cood Sollo Goder, but we did
+  you see a little little very calsag--the mour. *CHI: [coot is a
+  city and the sate in the Both's evager and Mispy Mer,"
+- temp 0.8 "Hello, how are you?" -> ". Did a selppitbson I've joom
+  in there to get me it and you had colit, a seay, to hear the waty
+  pecant inlent fulls lowings, when it had of pit? I know I did you"
+Generation ~890 tok/s (~3,000 B/s). Honest read: loss much better,
+samples still incoherent with invented words, questions unanswered
+— not a chatbot. decide-bpe smoke: "The cat sat on the" ranked
+dog > quickly > mat > purple (wrong, margin 0.26, 13.3ms) — no
+memory evidence in decide-bpe yet.
+
+## codemix: pure-code context-mixing LM vs neural (2026-12-27)
+
+Hypothesis test (Mahdi, after Trinkle23897/beating-neural-nets heuristic
+learning): maybe hard long neural training is not needed. `codemix`
+(`src/codemix.blood`, CLI `blooduck codemix`) is a code-only byte LM:
+counting/indexing pass only, no gradient-trained neural net. Experts:
+byte n-grams orders 0..8 (0/1 dense, >=2 bounded open-addressing hash
+tables of packed u64 entries: fingerprint|count|distinct), word-prefix,
+(previous-word + prefix) and (prev2+prev+prefix) word experts, each
+Witten-Bell-smoothed toward the previous expert in the chain; a
+match/copy expert (8-byte gram index into the corpus, backward-extended
+match length L, weight 0.8*L/(L+32), only L>=12). Experts are combined
+by online logistic mixing (PAQ-style): 4 buckets (word-start x
+long-match) x 12 experts = 48 scalar weights fitted by gradient steps
+prequentially during the counting pass (predict byte, update weights,
+then count it) — disclosed fitted-weight code, not a neural net.
+Tables are bounded with PAQ-style eviction on probe exhaustion
+(counted/reported); counts saturate per context. Deterministic.
+Eval: sequential over the first 1MiB of `babylm-heldout.txt`, frozen
+(counts/index fixed) and adaptive/prequential (counts+index+mixer
+updated after scoring each byte = online learning, disclosed).
+Caveat: neural held-out numbers below are 500 token/byte windows
+(~218KB coverage, windowed context), codemix is sequential over the
+full 1MiB with growing context — same file, not identical protocol.
+
+Dev protocol for all tuning: dev = mix[8388608..8650752) (262,144 B,
+unseen by the equal-data model; excluded via --skip-start/--skip-len
+for full-data scale selection). Held-out was not used for tuning.
+Equal-data (first 8,388,608 B, frozen dev) variants: plain
+interpolation, no mixer 1.8980; global mixer 1.4676; bucketed mixer
+1.4325 (abs-discount 0.9 base); Witten-Bell 1.4255; WB+mixer-lr 0.03
+**1.4224** (chosen); no word experts 1.4737; sparse experts 1.4427
+(hurt, dropped); order 6 1.4446 / order 7 1.4330 / order 8 chosen;
+no match 1.4453 (match helps ~0.02); scale M 1.4281 vs S chosen.
+Full-data-minus-dev frozen dev by table scale: S 1.4753, M 1.4109,
+L 1.3521, XL 1.3286 (XL chosen for full; RAM est 0.26/0.47/0.89/1.73GB).
+Bug found and fixed during tuning: bounded-table eviction can make
+stored pair count > context total, inflating scalar probs above 1 and
+flattering small tables; probabilities are now clamped (regression
+test added) and all pre-clamp variant numbers were discarded.
+
+| Model | Data seen | Build/train | Held-out nats/byte (frozen) | Adaptive | Eval speed | Size |
+|---|---:|---:|---:|---:|---:|---:|
+| BPE neural d320 L4 1.52M | 8.39MB | 4,082s | 1.4801 (500 tok-windows) | — | gen ~3,000 B/s | 18MB ckpt |
+| Byte neural d320 L4 1.03M | 4.19MB | ~3,770s total | 1.7823 (500 windows) | — | — | 12MB ckpt |
+| codemix equal-data (scale S) | 8.39MB | **16.9s** | **1.3647** (1MiB seq) | 1.1954 | 632k B/s frozen, 389k adapt | 207MB disk, 219MB RAM est (459MB RSS incl. buffers) |
+| codemix full (scale XL) | 53.3MB | **112.4s** | **1.1928** (1MiB seq) | 1.1145 | 572–617k B/s frozen, 375k adapt | 1.16GB serialized (computed, not written), 1.73GB RAM est (1.78GB RSS) |
+
+Generation is 2.1–5.6k B/s (full 256-way distribution per byte).
+Equal model saved to `models/codemix-equal.cmix` (198MiB, load
+round-trip verified; occupied 16.53M entries, 22.6M evictions).
+Full XL: occupied 91.8M entries, 67.2M evictions.
+
+Hybrid (arithmetic mixture with the byte neural checkpoint, read-only;
+BPE token probs have no exact byte distribution, so the byte model is
+the proper partner): dev sweep (full-minus-dev codemix, first 64KiB
+dev) codemix 1.4423, neural 2.0717, best w_neural=0.10 -> 1.4187.
+Held-out first 64KiB at w=0.10 (clean, frozen): hybrid 0.8957 vs
+codemix-only 0.8910 — the dev gain did not transfer. Neural
+complementarity is not established by this test.
+
+Verbatim samples (equal-data model, prompt "Hello, how are you?\n",
+300 bytes, seed 7): greedy -> "*CHI:\tyou do it against the dollars
+and the little face, then the great many people that are you going to
+be fun to have some more the the problem of what the the problem of
+what ..." (loops, typical); temp 0.8 -> "*CHI:\tme official probably
+high in the Lot  I must have her her, and you have lost half shun
+with Ö?\nBut they are.\nJust one by only presents Whipposing the
+German at once Adam.\n*CHI:\ttwo sets of that be on 5 November 2010
+TV sitcom could make another game." Format/words fluent-ish,
+semantics incoherent — not a chatbot, same honest read as neural.
+
+Verdict: at BabyLM scale the hypothesis holds for LM loss — counting
++ heuristic policy + 48 fitted mixer weights beat the long neural
+train on equal data (1.365 vs 1.480, protocol caveat above) in 17s
+vs 4,082s, ingest the full 53.3MB in 112s, infer ~200x faster, and
+adapt online for free. Code loses on size (207MB–1.16GB and corpus
+retained verbatim vs 18MB checkpoint), compactness/scaling (tables
+grow with data; neural compresses into parameters), abstraction,
+transfer, semantics/reasoning, and generation coherence (greedy
+loops). Long training is still needed for a small, generalizing,
+representational model (JEPA/planning/GeoMind grounding); it is not
+needed for competitive byte-level loss on this corpus.
+
+## decide-bpe memory grounding + vocab guards (2026-12-28)
+
+`decide-bpe` previously ranked by model NLL only (no episodic memory, no
+confidence/OOD abstention). It now shares the byte path exactly:
+`memory_evidence` + `rank_decision` extracted in `src/decide.blood`,
+`decide_bpe` in `src/bpe_stream.blood`, CLI `--memory/--memory-weight/
+--margin/--max-nll/--no-memory`, evidence text printed per option.
+Vocab guards added both ways: byte commands (train/eval/generate/teach/
+sleep/bench/decide/stream/agent) fail loudly on a vocab!=256 checkpoint,
+BPE commands (stream-bpe/generate-bpe/decide-bpe) fail on a checkpoint
+whose vocab does not match the merges — previously both silently scored
+garbage. Tests 44 -> 47/47 (`blood check` ok).
+
+Evidence-semantics fix found by a worked example: an episode matching the
+context but NOT stating the option previously contributed its full
+context-overlap ratio to that option, inflating every option. With the
+taught episode "geomind runs on the cpu and learns by streaming",
+decide-bpe ranked " moon" (memory 1.000, NLL 4.02) above " cpu"
+(memory 1.500, NLL 5.32). Evidence now counts only when the episode
+literally states the option (paraphrase options get no memory evidence;
+decision rests on NLL/abstention). After: " cpu" wins, margin 0.946.
+Regression test added.
+
+Benchmark (`experiment decide-bpe`, seed 42, BPE checkpoint at 8.39MB
+seen; same 50-fact protocol as byte `experiment decide`):
+- Fact choice (taught color vs wrong color): with memory **47/50**,
+  without 26/50, abstained 1/50, p50 latency ~60ms on continuation pairs.
+  Before the evidence fix it was 38/50 with memory.
+- Byte model same protocol after the fix: **40/50** with memory
+  (was 33/50), 26/50 without — the fix helps both paths.
+- Held-out continuation (true next 32 bytes vs elsewhere, 64-byte
+  context, BabyLM held-out, no memory): **33/60**, abstained 2/60 —
+  weak, honestly reported. Cold recurrent state (~19 context tokens),
+  context/option tokenization boundary, and only 8.39MB seen are the
+  likely causes; byte model scores 48/60 on Shakespeare, its training
+  domain, so the protocols are not directly comparable.
+- Smoke: "The cat sat on the" now ranks " mat" first (was dog first in
+  the 2026-12-27 smoke) at NLL 3.25/byte — short cold-context options
+  score far worse than the 1.48 held-out windowed loss, same cold-start
+  effect as continuation.
+Memory is retrieval grounding, reported separately from model NLL;
+none of this is weight learning. Raw JSON: `results/decide_bpe.json`,
+`results/decide.json` (regenerated with the evidence fix).
+
+## BPE stream continuation to 12.06MB (2026-12-28)
+
+Resumed `stream-bpe` from offset 8,388,608 (same config: d320 L4 vocab
+2048 tied, seq128 batch8, lr0 0.002 inverse-sqrt decay-bytes 2,000,000,
+reservoir replay, checkpoint every 2 chunks; pre-run backup
+`models/blooduck-bpe-20261227.bin.bak` sha256 c56586c6…). Planned
++8,388,608 bytes; stopped after the chunk-46 checkpoint at offset
+12,058,624 (bytes_seen 12,058,619, ~22.6% of the 53.3MB mix) because a
+VM restart mid-run killed the first process at chunk 43 (checkpoint/
+state at chunk 42 intact, chunk 43 redone on resume, reservoir empty
+on resume) and host throughput then fell to ~767 byte/s cumulative
+(vs ~2,055 before), making the remaining 4.72MB a ~1.7h tail. The
+stream is resumable exactly where it stopped; log
+`results/stream-bpe-20261228.log`, checkpoint sha256 1ced0569….
+
+Held-out (identical protocol: first 256KB of held-out file, 500
+token-windows): **1.4801 -> 1.4151** at 11.01MB (resume eval) ->
+**1.3634 nats/byte** at 12.06MB (4.6563 nats/token, bpb 1.970,
+byte-ppl 3.91). Train loss EMA 5.375 -> 4.994 nats/token, lr
+0.000867 -> 0.000754, 0 rollbacks. For scale: codemix equal-data
+(8.39MB) scored 1.3647 frozen sequential over 1MiB — the neural model
+now matches that number at 12.06MB under its windowed protocol
+(protocols differ; codemix full-data is 1.1928). Size remains the
+neural win: 18MB checkpoint vs 207MB codemix tables.
+
+Verbatim samples (seed 7, 60 tokens, not cherry-picked):
+- temp 0.5 "Hello, how are you?" -> "!\nCrom the nuts of the ccrilious
+  aga conternice of the sent on a camul, which the sweet of the hopor,
+  so the cincent is a little trubeny of the sept "
+- temp 0.5 "What is your name?" -> "y Vripe, the sent of the bad that
+  be all the good in the other fevines of a cames.\n- there's the
+  sundal scrifcal that the cerces of the tounth to the sace of the t"
+- temp 0.8 "Hello, how are you?" -> ". \"he's not amaping a ladot. All
+  which did it found a little own faones of crazs of love prins and
+  that dofcriprly life ryoubenious upon the Vines and a wead, "
+Honest read: loss keeps improving, samples still incoherent with
+invented words, questions unanswered — not a chatbot. decide-bpe
+rerun on the new checkpoint: fact choice 47/50 with memory (28/50
+without), held-out continuation 31/60 (was 33/60 at 8.39MB) — the
+cold-context continuation ranking did not improve with loss, so that
+weakness is protocol/boundary, not just training bytes.
+Next: resume stream toward 16.78MB+ when host speed recovers
+(`--resume --max-bytes 4718592` finishes the planned doubling),
+dialogue-format fine-tune later.
+
+## GeoMind irrigation v2: partial observation (2026-12-28)
+
+Side project `~/workspace/geomind-irrigation` (Blood-native, FAO-56-style
+synthetic simulator; v1 oracle results reproduced exactly, timings aside).
+v2 removes the v1 cheat: the policy sees only an estimated depletion —
+balance model on mis-estimated TAW (x0.82-1.22) with biased ET
+(x0.85-1.15), corrected daily by a soil probe (static bias +-0.12 TAW,
+noise sd 0.05 TAW, gain 0.35) and optionally NDVI (5-day revisit) as
+trigger and/or assimilation (deficit -> stress memory -> Ks -> implied
+depletion, gain swept on train only: 0.2 chosen; gain 0 had best train
+RMSE). Irrigation/rain assumed known exactly. Each arm retuned on the
+48 train scenarios with the oracle's budget (220x16, seed 42); MLP-ES
+retuned under mode 4. Advice cites estimate uncertainty, abstains when
+uncertainty >0.25 TAW. Tests 8/8.
+
+Held-out reward $/ha (same-dist / shifted), est. RMSE in TAW fraction:
+oracle 1751/1825 (0); v1 policy in field 1727/1810 (.058/.062);
+m1 probe+balance 1743/1795 (.053/.055); m2 +NDVI trigger 1741/1810;
+m3 +NDVI assimilation 1752/1807 (.058/.061); m4 both 1745/1806;
+m4 train-chosen gain 1745/1809; tiny MLP noisy 1497/1652;
+fixed baseline noisy 1708/1772; ceiling 1756/1877.
+
+Honest read: with a decent probe, partial observation is cheap
+(~$8-30/ha after retuning) and NDVI assimilation as implemented makes
+the state estimate worse (stress-memory lag biases the inversion);
+reward deltas from NDVI (+-~$15/ha) are within tuning noise. NDVI's
+case needs harsher sensing (dropout/drift/no probe) or stress-state
+assimilation — next step. Synthetic simulator, not field evidence.
+
+## Seed-Duck 2026-12-28 (~/workspace/seed-duck/results.txt)
+Synthetic village, $/ha rankings only. Held-out home: global tuned
+1808 (equal) / 1802 (auction); seed pop selfish 1742, cooperative
+1743, mixed 1761; fixed+equal 1774, fixed+auction 1752. Shifted home:
+tuned 1439/1438, coop pop 1403, fixed+auction 1383. Shifted NEW
+village: fixed+auction 1639 (best), tuned+auction 1628, selfish pop
+1628, coop pop 1603, fixed+equal 1495. Selfish breeding -> bid_k ~2.8,
+thr ~0.30 (shouty ducks); diversity vs clone = wash (negative).
+
+## Dreaming duck — counterfactual sleep (2026-12-28)
+seed-duck dream/dream-low; equal budget 17,280 village-seasons/arm/
+seed, 5 seeds, auction, 12yr eval sets. $/ha synthetic, ranking only.
+6 experienced seasons — held/shifted/extreme/extreme+new:
+fixed 1771/1272/818/1019; plain 1815/1301/817/994; dream
+1803/1294/816/988; generic 1812/1307/820/999; dreams-only
+1815/1308/823/999; dream+equity 1804/1296/816/1006; plain2x
+1816/1303/815/990.
+2 experienced seasons: plain 1794/1282/811/1033; dream
+1805/1298/820/991; generic 1820/1316/825/990; dreams-only
+1798/1295/821/992; dream+equity 1802/1291/820/1006.
+Verdict: sleep wins only in low-experience regime at home; generic
+randomization wins home mean with worse worst-field + shift
+knowledge; transfer to new village under extreme weather punishes
+all scarcity-tuned arms vs plain/fixed. Equity objective is the
+robust add-on. Full tables: seed-duck/results-dream*.txt.
+
+## BPE stream doubling completed: 16.78MB seen (2026-12-28)
+
+Resumed `stream-bpe` from offset 12,058,624 for the remaining
+4,718,592 bytes of the planned doubling (chunks 47-64; same config:
+d320 L4 vocab 2048 tied, seq128 batch8, lr0 0.002 inverse-sqrt
+decay-bytes 2,000,000, reservoir replay, checkpoint every 2 chunks;
+pre-run backup `models/blooduck-bpe-20261228-pre.bin.bak` sha256
+1ced0569..., new checkpoint sha256 5e051bf2...). `blood check` ok,
+tests 47/47 before training. Log `results/stream-bpe-20261228b.log`.
+
+Held-out (identical protocol: 500 token-windows): **1.3634 ->
+1.3032 nats/byte** (4.4506 nats/token, bpb 1.880, byte-ppl 3.68).
+Total seen 16,777,211 bytes = 31.5% of the 53.3MB mix, exactly 2x
+the 8.39MB first run (1.4801 then). Train loss EMA 4.994 -> 4.644
+nats/token, lr 0.000747 -> 0.000653, 1,586 updates, 0 rollbacks,
+3,151s. Throughput 1,498 byte/s average under parallel-work CPU
+contention (first chunk 2,262 B/s; 2,055 B/s at full host speed in
+the 2026-12-27 run). Remaining mix 34.84MB (~4.7h uncontended).
+
+Verbatim samples (seed 7, 60 tokens, not cherry-picked):
+- temp 0.5 "Hello, how are you?" -> "(I think I have a sculctor
+  that we will be agening it to the population to the phontedy and
+  the scuts of the Alpitlin and a boy of the Drands and fute."
+- temp 0.5 "What is your name?" -> "\"Then you know I can be the
+  scessing, but you can see you to see you to do you see how to go
+  on the money to leave you in the same skoses of the Gost..."
+- temp 0.8 "Hello, how are you?" -> "(Mr. Hor, the Harkillman
+  you're seen of it, and they throwing the inquessons and resident
+  able and I are her upmles to the two now, stoufed it by our
+  heamloud of the met of a"
+Honest read: loss keeps improving steadily with bytes, samples
+still incoherent with invented words, questions unanswered — not
+a chatbot. decide-bpe rerun on the new checkpoint: fact choice
+**44/50 with memory (was 47/50 at 12.06MB)**, 27/50 without,
+held-out continuation 32/60 (was 31/60), abstained 4/60. Lower LM
+loss did not improve grounded choice; as the model prior sharpens
+it overrides fixed-weight memory evidence more often, so evidence
+calibration (weight/margin vs model confidence) is the lever.
+Memory remains retrieval grounding, not weight learning.
+
+## decide-calib: evidence matching was the bug, not the weight (2026-12-28)
+
+Daily increment. Motivation: taught-fact choice at fixed memory
+weight 1.5 fell 47/50 -> 44/50 as the BPE stream went 12.06MB ->
+16.78MB; the standing hypothesis was a sharpening model prior
+overriding fixed-weight memory evidence. New experiment
+`decide-calib` sweeps memory weight x evidence gate analytically
+(score is linear in w; NLL + raw evidence computed once per query)
+on dev facts (n=300, seed 1001, full memory taught), selects by a
+pre-registered rule (smallest w, then smallest gate, within 0.5pp
+of best dev taught), and evaluates once on disjoint test facts
+(n=300, seed 2002), under three memory conditions: taught (correct
+episode), stale (only a wrong episode for the entity), conflict
+(correct + wrong episodes, no supersede).
+
+Root cause found by a new test before the sweep could run:
+`memory_evidence` matched context tokens and options by plain
+substring, so entity "ada" matched episodes about "ada1" and a
+wrong option stated about a prefix-sibling entity received FULL
+evidence (1.5); wrong options about other entities also leaked
+~0.80 raw evidence past the 0.8 gate (shared the/is tokens plus
+substring-inflated document frequencies), shrinking the effective
+evidence gap to ~0.7. Fix: `contains_word` word-boundary matching
+for context tokens, document frequencies, and the stated option;
+evidence gate is now a parameter (`--memory-gate`, default 0.8);
+IDF weights hoisted out of the episode loop (O(E^2*T) -> O(E*T)
+substring scans, scores bit-identical). Tests 47 -> 50, all pass;
+agent experiment unchanged except timings.
+
+Results (test split, n=300, at the unchanged defaults w=1.5,
+gate=0.8): taught **300/300 at all three checkpoints** (8.39MB,
+12.06MB, 16.78MB); no-memory 149/144/153 (chance); stale 0/300
+(memory fully trusted when wrong — the quantified cost of
+grounding); conflict 149/144/153 = no-memory level (equal evidence
+cancels at any w; supersede, not weight, is the fix). Dev-selected
+w* was 1.0 at 8.39/12.06MB and 1.5 at 16.78MB — the saturation
+point does drift up as the prior sharpens, but the default still
+saturates; gate had no effect at any w after the matching fix
+(wrong-entity raw evidence now ~0.72, below the 0.8 gate). Raising
+w buys nothing taught-side and only deepens stale trust, so
+defaults are unchanged. Direct A/B on the original protocol, same
+16.78MB checkpoint: `experiment decide-bpe` fact choice
+**44/50 -> 50/50 with memory** (abstain 1 -> 0), 27/50 without and
+continuation 32/60 unchanged. Decide latency with a 5,001-episode
+memory: 16.4ms end to end. JSON: results/decide_calib_{8mb,12mb,
+16mb}.json. Synthetic facts; memory is retrieval grounding, not
+weight learning. Next levers: episode supersede/update semantics
+for the conflict condition, stale-memory detection, continuation
+ranking (still 32/60).

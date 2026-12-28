@@ -1,0 +1,1207 @@
+/// codemix: pure-code context-mixing byte language model (heuristic-learning
+/// test: can counting + hand-designed policy replace long neural training?).
+///
+/// No gradient-trained neural network anywhere in this file. "Training" is
+/// one counting/indexing pass over the corpus:
+///   * expert contexts, low -> high: byte n-grams orders 0..7 (0/1 dense,
+///     >=2 bounded open-addressing hash tables of packed u64 entries:
+///     32-bit fingerprint | u16 count | u16 distinct), current-word-prefix
+///     expert, (previous word + current prefix) expert, sparse-offset
+///     experts (bytes at -2,-3,-5,-8 and -1,-3,-4,-7);
+///   * interpolation between experts is Witten-Bell (default) or absolute
+///     discounting (Kneser-Ney-style recursion without continuation counts):
+///     P_e(b) = (c + D * P_lower(b)) / (N + D)   [Witten-Bell]
+///     where c = count(context,b), N = count(context), D = distinct bytes
+///     seen after context. This is PPM/PAQ-spirit escape/backoff, fitted
+///     only by counting; the few scalar knobs (smoothing mode, discount,
+///     match weight curve, table sizes, expert set) are hand/heuristic
+///     choices selected on a dev slice, never on held-out.
+///   * match/copy expert (top mixture): hash index of the last
+///     `match_gram` bytes into the training corpus; the byte that followed
+///     the most recent identical gram is predicted with weight
+///     w = match_max_w * L / (L + match_k), L = backward-extended exact
+///     match length. P = (1-w) * P_experts + w * q_match.
+/// Expert combination: online logistic mixing (PAQ-style) over the chain
+/// probabilities of each expert — ~10 scalar weights fitted by gradient
+/// steps prequentially during the counting pass (predict byte, update
+/// weights, then count it). This is disclosed fitted-weight code, not a
+/// neural net; --no-mixer gives the pure interpolated model.
+/// Tables are bounded: when a probe sequence is exhausted the home slot is
+/// overwritten (PAQ-style eviction, counted and reported); counts saturate
+/// at 65000 per context (frequent contexts freeze, ratios already sharp).
+/// Deterministic: same data + config => identical model and scores.
+///
+/// Eval modes: frozen (counts/index fixed; only context advances) and
+/// adaptive/prequential (after scoring each byte, counts + match index are
+/// updated with it — online learning, disclosed wherever reported).
+namespace blooduck
+
+@derive(Copy)
+pub struct CodemixCfg {
+    pub max_order: u64
+    pub smooth: u64
+    pub discount: f64
+    pub match_on: bool
+    pub match_gram: u64
+    pub match_k: f64
+    pub match_max_w: f64
+    pub match_min: u64
+    pub word_on: bool
+    pub sparse: u64
+    pub scale: u64
+    pub mixer_on: bool
+    pub mixer_lr: f64
+    pub mixer_warmup: u64
+    pub mixer_buckets: u64
+    pub mixer_decay: f64
+    pub word2_on: bool
+}
+
+pub fn CodemixCfg.default() -> CodemixCfg {
+    // Defaults = dev-selected configuration (see RESULTS.md codemix):
+    // order 8, Witten-Bell smoothing, no sparse experts, mixer lr 0.03
+    // with 4 buckets, conservative match (k=32, max_w=0.8, min_len=12).
+    CodemixCfg {
+        max_order: 8,
+        smooth: 0,
+        discount: 0.9,
+        match_on: true,
+        match_gram: 8,
+        match_k: 32.0,
+        match_max_w: 0.8,
+        match_min: 12,
+        word_on: true,
+        sparse: 0,
+        scale: 0,
+        mixer_on: true,
+        mixer_lr: 0.03,
+        mixer_warmup: 65536,
+        mixer_buckets: 4,
+        mixer_decay: 2000000.0,
+        word2_on: true,
+    }
+}
+
+// Expert kinds.
+priv const CM_DENSE0: u64 = 0
+priv const CM_DENSE1: u64 = 1
+priv const CM_NGRAM: u64 = 2
+priv const CM_WORDPREFIX: u64 = 3
+priv const CM_WORD: u64 = 4
+priv const CM_SPARSE: u64 = 5
+priv const CM_SPARSE2: u64 = 6
+priv const CM_WORD2: u64 = 7
+
+priv const CM_CTX_SALT: u64 = 0xA0761D6478BD642Fu64
+priv const CM_PAIR_SALT: u64 = 0xE7037ED1A0B428DBu64
+priv const CM_MATCH_SALT: u64 = 0x8EBC6AF09C88C6E3u64
+priv const CM_WORD_INIT: u64 = 1469598103934665603u64
+priv const CM_PROBE: u64 = 32
+priv const CM_COUNT_CAP: u64 = 65000
+
+pub struct Codemix {
+    pub cfg: CodemixCfg
+    pub kinds: Vec<u64>
+    pub params: Vec<u64>
+    pub table_off: Vec<u64>
+    pub table_mask: Vec<u64>
+    pub slots: Vec<u64>
+    pub used: Vec<u64>
+    pub evictions: Vec<u64>
+    pub dense0: Vec<u64>
+    pub dense0_total: u64
+    pub dense0_distinct: u64
+    pub dense1: Vec<u64>
+    pub dense1_total: Vec<u64>
+    pub dense1_distinct: Vec<u64>
+    pub match_slots: Vec<u64>
+    pub match_mask: u64
+    pub match_used: u64
+    pub corpus: Vec<u8>
+    pub train_len: u64
+    pub train_bytes: u64
+    // streaming context state (reset_context; not part of the learned model)
+    pub hist: u64
+    pub hist_len: u64
+    pub ring: Vec<u8>
+    pub pos: u64
+    pub cur_word_hash: u64
+    pub prev_word_hash: u64
+    pub prev2_word_hash: u64
+    pub cur_word_len: u64
+    pub theta: Vec<f64>
+    pub mixer_updates: u64
+}
+
+@overflow(wrap)
+priv fn cm_hash(key: u64) -> u64 {
+    let z = key + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn cm_fp(key: u64, salt: u64) -> u64 {
+    (cm_hash(key ^ salt) >> 32) | 0x80000000u64
+}
+
+@overflow(wrap)
+priv fn cm_pack(fp: u64, cnt: u64, aux: u64) -> u64 {
+    (fp << 32) | ((cnt & 0xFFFFu64) << 16) | (aux & 0xFFFFu64)
+}
+
+priv fn cm_entry_cnt(e: u64) -> u64 { (e >> 16) & 0xFFFFu64 }
+priv fn cm_entry_aux(e: u64) -> u64 { e & 0xFFFFu64 }
+
+/// log2 table size for an expert under a scale preset
+/// (0=S, 1=M, 2=L, 3=tiny for tests). Match index sized separately.
+priv fn cm_table_log2(scale: u64, kind: u64, param: u64) -> u64 {
+    if scale == 3 { return 12 }
+    let base = 20u64
+    if kind == CM_NGRAM {
+        if param == 2 { base = 20 }
+        if param == 3 { base = 20 }
+        if param == 4 { base = 21 }
+        if param == 5 { base = 22 }
+        if param == 6 { base = 22 }
+        if param == 7 { base = 21 }
+        if param >= 8 { base = 21 }
+    }
+    if kind == CM_WORDPREFIX { base = 20 }
+    if kind == CM_WORD { base = 21 }
+    if kind == CM_WORD2 { base = 21 }
+    if kind == CM_SPARSE { base = 21 }
+    if kind == CM_SPARSE2 { base = 21 }
+    if scale == 1 { base + 1 } else if scale == 2 { base + 2 } else if scale == 4 { base - 1 } else if scale == 5 { base - 2 } else if scale == 6 { base - 3 } else if scale == 7 { base + 3 } else { base }
+}
+
+priv fn cm_match_log2(scale: u64) -> u64 {
+    if scale == 3 { 12 } else if scale == 1 { 23 } else if scale == 2 { 24 } else if scale == 4 { 21 } else if scale == 5 { 20 } else if scale == 6 { 19 } else if scale == 7 { 25 } else { 22 }
+}
+
+priv fn cm_zeros_f64(n: u64) -> Vec<f64> {
+    let v: Vec<f64> = []
+    for _i in 0u64..n { v.push(0.0) }
+    v
+}
+
+pub fn Codemix.new(cfg: CodemixCfg) -> Codemix {
+    let kinds: Vec<u64> = []
+    let params: Vec<u64> = []
+    kinds.push(CM_DENSE0); params.push(0)
+    if cfg.max_order >= 1 { kinds.push(CM_DENSE1); params.push(1) }
+    if cfg.max_order >= 2 { kinds.push(CM_NGRAM); params.push(2) }
+    if cfg.word_on { kinds.push(CM_WORDPREFIX); params.push(0) }
+    if cfg.max_order >= 3 { kinds.push(CM_NGRAM); params.push(3) }
+    if cfg.word_on { kinds.push(CM_WORD); params.push(0) }
+    if cfg.word_on && cfg.word2_on { kinds.push(CM_WORD2); params.push(0) }
+    if cfg.max_order >= 4 { kinds.push(CM_NGRAM); params.push(4) }
+    if cfg.sparse >= 1 { kinds.push(CM_SPARSE); params.push(0) }
+    if cfg.max_order >= 5 { kinds.push(CM_NGRAM); params.push(5) }
+    if cfg.sparse >= 2 { kinds.push(CM_SPARSE2); params.push(0) }
+    if cfg.max_order >= 6 { kinds.push(CM_NGRAM); params.push(6) }
+    if cfg.max_order >= 7 { kinds.push(CM_NGRAM); params.push(7) }
+    if cfg.max_order >= 8 { kinds.push(CM_NGRAM); params.push(8) }
+    let table_off: Vec<u64> = []
+    let table_mask: Vec<u64> = []
+    let used: Vec<u64> = []
+    let evictions: Vec<u64> = []
+    let total_slots = 0u64
+    for i in 0u64..kinds.len() {
+        table_off.push(total_slots)
+        if kinds[i] == CM_DENSE0 || kinds[i] == CM_DENSE1 {
+            table_mask.push(0)
+        } else {
+            let size = 1u64 << cm_table_log2(cfg.scale, kinds[i], params[i])
+            table_mask.push(size - 1)
+            total_slots += size
+        }
+        used.push(0)
+        evictions.push(0)
+    }
+    let slots: Vec<u64> = []
+    for _i in 0u64..total_slots { slots.push(0) }
+    let match_size = 1u64 << cm_match_log2(cfg.scale)
+    let match_slots: Vec<u64> = []
+    for _i in 0u64..match_size { match_slots.push(0) }
+    let dense0: Vec<u64> = []
+    for _i in 0u64..256 { dense0.push(0) }
+    let dense1: Vec<u64> = []
+    for _i in 0u64..65536 { dense1.push(0) }
+    let dense1_total: Vec<u64> = []
+    let dense1_distinct: Vec<u64> = []
+    for _i in 0u64..256 { dense1_total.push(0); dense1_distinct.push(0) }
+    let ring: Vec<u8> = []
+    for _i in 0u64..512 { ring.push(0u8) }
+    Codemix {
+        cfg: cfg, kinds: kinds, params: params,
+        table_off: table_off, table_mask: table_mask, slots: slots,
+        used: used, evictions: evictions,
+        dense0: dense0, dense0_total: 0, dense0_distinct: 0,
+        dense1: dense1, dense1_total: dense1_total, dense1_distinct: dense1_distinct,
+        match_slots: match_slots, match_mask: match_size - 1, match_used: 0,
+        corpus: [], train_len: 0, train_bytes: 0,
+        hist: 0, hist_len: 0, ring: ring, pos: 0,
+        cur_word_hash: CM_WORD_INIT, prev_word_hash: CM_WORD_INIT, prev2_word_hash: CM_WORD_INIT, cur_word_len: 0,
+        theta: cm_zeros_f64(kinds.len() * (if cfg.mixer_buckets > 0 { cfg.mixer_buckets } else { 1 })), mixer_updates: 0,
+    }
+}
+
+pub fn Codemix.reset_context(mut cm: Codemix) {
+    cm.hist = 0
+    cm.hist_len = 0
+    cm.pos = 0
+    cm.cur_word_hash = CM_WORD_INIT
+    cm.prev_word_hash = CM_WORD_INIT
+    cm.prev2_word_hash = CM_WORD_INIT
+    cm.cur_word_len = 0
+    for i in 0u64..512 { cm.ring[i] = 0u8 }
+}
+
+/// Byte k positions back in the current stream (k=0 is most recent).
+pub fn Codemix.byte_back(cm: Codemix, k: u64) -> u8 {
+    if cm.pos <= k { return 0u8 }
+    cm.ring[(cm.pos - 1 - k) & 511u64]
+}
+
+@overflow(wrap)
+pub fn Codemix.feed_context(mut cm: Codemix, b: u8) {
+    cm.hist = (cm.hist << 8) | b.to_u64()
+    cm.hist_len += 1
+    cm.ring[cm.pos & 511u64] = b
+    cm.pos += 1
+    if b == 32u8 || b == 10u8 || b == 9u8 || b == 13u8 {
+        if cm.cur_word_len > 0 {
+            cm.prev2_word_hash = cm.prev_word_hash
+            cm.prev_word_hash = cm.cur_word_hash
+        }
+        cm.cur_word_hash = CM_WORD_INIT
+        cm.cur_word_len = 0
+    } else {
+        cm.cur_word_hash = (cm.cur_word_hash ^ b.to_u64()) * 1099511628211u64
+        cm.cur_word_len += 1
+    }
+}
+
+/// Context key for expert ei under current state; active=false skips expert.
+@overflow(wrap)
+priv fn cm_expert_key(cm: Codemix, ei: u64) -> (u64, bool) {
+    let kind = cm.kinds[ei]
+    let param = cm.params[ei]
+    if kind == CM_NGRAM {
+        if cm.hist_len < param { return (0, false) }
+        if param >= 8 { return (cm.hist, true) }
+        let mask = (1u64 << (8 * param)) - 1
+        return (cm.hist & mask, true)
+    }
+    if kind == CM_WORDPREFIX {
+        let len = if cm.cur_word_len > 24 { 24 } else { cm.cur_word_len }
+        return (cm.cur_word_hash ^ (len * 0x9E3779B97F4A7C15u64), true)
+    }
+    if kind == CM_WORD {
+        let len = if cm.cur_word_len > 24 { 24 } else { cm.cur_word_len }
+        return (cm.prev_word_hash * 1099511628211u64 ^ cm.cur_word_hash ^ (len * 0xC2B2AE3D27D4EB4Fu64), true)
+    }
+    if kind == CM_WORD2 {
+        let len = if cm.cur_word_len > 24 { 24 } else { cm.cur_word_len }
+        return (cm.prev2_word_hash * 1099511628211u64 ^ cm.prev_word_hash * 0xC2B2AE3D27D4EB4Fu64 ^ cm.cur_word_hash ^ (len * 0x165667B19E3779F9u64), true)
+    }
+    if kind == CM_SPARSE {
+        if cm.hist_len < 8 { return (0, false) }
+        let key = cm.byte_back(1).to_u64()
+            | (cm.byte_back(2).to_u64() << 8)
+            | (cm.byte_back(4).to_u64() << 16)
+            | (cm.byte_back(7).to_u64() << 24)
+        return (key, true)
+    }
+    if kind == CM_SPARSE2 {
+        if cm.hist_len < 7 { return (0, false) }
+        let key = cm.byte_back(0).to_u64()
+            | (cm.byte_back(2).to_u64() << 8)
+            | (cm.byte_back(3).to_u64() << 16)
+            | (cm.byte_back(6).to_u64() << 24)
+        return (key, true)
+    }
+    (0, false)
+}
+
+/// Probe a table. Returns (slot index, found, entry). If not found and the
+/// probe sequence is exhausted, index is the home slot and entry is the
+/// occupant that an insert would evict (entry==0 means a free slot).
+@overflow(wrap)
+priv fn cm_find(cm: Codemix, ei: u64, key: u64, salt: u64) -> (u64, bool, u64) {
+    let off = cm.table_off[ei]
+    let mask = cm.table_mask[ei]
+    let h = cm_hash(key ^ salt ^ (ei * 0x9E3779B97F4A7C15u64))
+    let fp = (h >> 32) | 0x80000000u64
+    let home = h & mask
+    for i in 0u64..CM_PROBE {
+        let idx = off + ((home + i) & mask)
+        let e = cm.slots[idx]
+        if e == 0 { return (idx, false, 0) }
+        if (e >> 32) == fp { return (idx, true, e) }
+    }
+    (off + home, false, cm.slots[off + home])
+}
+
+@overflow(wrap)
+priv fn cm_update_expert(mut cm: Codemix, ei: u64, key: u64, b: u8) {
+    let (ci, cfound, centry) = cm_find(cm, ei, key, CM_CTX_SALT)
+    if cfound && cm_entry_cnt(centry) >= CM_COUNT_CAP { return }
+    let pair_key = key * 257u64 + b.to_u64()
+    let (pi, pfound, pentry) = cm_find(cm, ei, pair_key, CM_PAIR_SALT)
+    let pair_new = !pfound
+    if pfound {
+        let c = cm_entry_cnt(pentry)
+        cm.slots[pi] = cm_pack(pentry >> 32, if c < 65535 { c + 1 } else { c }, cm_entry_aux(pentry))
+    } else {
+        cm.slots[pi] = cm_pack(cm_fp(pair_key, CM_PAIR_SALT ^ (ei * 0x9E3779B97F4A7C15u64)), 1, 0)
+        if pentry == 0 { cm.used[ei] += 1 } else { cm.evictions[ei] += 1 }
+    }
+    // Context entry: if the pair insert landed on the ctx slot we had
+    // picked (both were the same free slot, or an eviction), re-probe.
+    let ci2 = ci
+    let cfound2 = cfound
+    let centry2 = centry
+    if pi == ci {
+        let (nci, ncfound, ncentry) = cm_find(cm, ei, key, CM_CTX_SALT)
+        ci2 = nci
+        cfound2 = ncfound
+        centry2 = ncentry
+    }
+    if cfound2 {
+        let total = cm_entry_cnt(centry2)
+        let distinct = cm_entry_aux(centry2)
+        let nd = if pair_new && distinct < 65535 { distinct + 1 } else { distinct }
+        cm.slots[ci2] = cm_pack(centry2 >> 32, total + 1, nd)
+    } else {
+        cm.slots[ci2] = cm_pack(cm_fp(key, CM_CTX_SALT ^ (ei * 0x9E3779B97F4A7C15u64)), 1, 1)
+        if centry2 == 0 { cm.used[ei] += 1 } else { cm.evictions[ei] += 1 }
+    }
+}
+
+/// Count one observed byte under the current context (all experts).
+pub fn Codemix.update_counts(mut cm: Codemix, b: u8) {
+    if cm.dense0[b.to_u64()] == 0 { cm.dense0_distinct += 1 }
+    cm.dense0[b.to_u64()] += 1
+    cm.dense0_total += 1
+    if cm.hist_len >= 1 && cm.cfg.max_order >= 1 {
+        let ctx = cm.hist & 255u64
+        let idx = ctx * 256 + b.to_u64()
+        if cm.dense1[idx] == 0 { cm.dense1_distinct[ctx] += 1 }
+        cm.dense1[idx] += 1
+        cm.dense1_total[ctx] += 1
+    }
+    for ei in 0u64..cm.kinds.len() {
+        if cm.kinds[ei] == CM_DENSE0 || cm.kinds[ei] == CM_DENSE1 { continue }
+        let (key, active) = cm_expert_key(cm, ei)
+        if active { cm_update_expert(mut cm, ei, key, b) }
+    }
+}
+
+/// Insert/refresh match index: gram (packed, last byte low) starting at
+/// corpus position `start`. Most recent occurrence wins on eviction.
+@overflow(wrap)
+priv fn cm_match_insert(mut cm: Codemix, gram_key: u64, start: u64) {
+    let h = cm_hash(gram_key ^ CM_MATCH_SALT)
+    let fp = (h >> 32) | 0x80000000u64
+    let home = h & cm.match_mask
+    for i in 0u64..CM_PROBE {
+        let idx = (home + i) & cm.match_mask
+        let e = cm.match_slots[idx]
+        if e == 0 {
+            cm.match_slots[idx] = (fp << 32) | (start + 1)
+            cm.match_used += 1
+            return
+        }
+        if (e >> 32) == fp {
+            cm.match_slots[idx] = (fp << 32) | (start + 1)
+            return
+        }
+    }
+    cm.match_slots[home] = (fp << 32) | (start + 1)
+}
+
+/// Match expert under current context: (predicted byte, weight, match len).
+/// Weight 0 means no usable match.
+@overflow(wrap)
+pub fn Codemix.match_predict(cm: Codemix) -> (u64, f64, u64) {
+    if !cm.cfg.match_on { return (0, 0.0, 0) }
+    let gram = cm.cfg.match_gram
+    if gram == 0 || gram > 8 || cm.hist_len < gram { return (0, 0.0, 0) }
+    let key = if gram >= 8 { cm.hist } else { cm.hist & ((1u64 << (8 * gram)) - 1) }
+    let h = cm_hash(key ^ CM_MATCH_SALT)
+    let fp = (h >> 32) | 0x80000000u64
+    let home = h & cm.match_mask
+    let start = 0u64
+    let found = false
+    for i in 0u64..CM_PROBE {
+        let idx = (home + i) & cm.match_mask
+        let e = cm.match_slots[idx]
+        if e == 0 { break }
+        if (e >> 32) == fp {
+            start = (e & 0xFFFFFFFFu64) - 1
+            found = true
+            break
+        }
+    }
+    if !found { return (0, 0.0, 0) }
+    if start + gram >= cm.corpus.len() { return (0, 0.0, 0) }
+    // Verify the candidate really matches the context (hash collisions).
+    for i in 0u64..gram {
+        if cm.corpus[start + i] != cm.byte_back(gram - 1 - i) { return (0, 0.0, 0) }
+    }
+    // Extend the match backwards for a confidence length.
+    let extra = 0u64
+    while extra < 120 && start > extra && cm.hist_len > gram + extra
+        && cm.corpus[start - 1 - extra] == cm.byte_back(gram + extra) {
+        extra += 1
+    }
+    let len = gram + extra
+    if len < cm.cfg.match_min { return (0, 0.0, len) }
+    let w = cm.cfg.match_max_w * len.to_f64() / (len.to_f64() + cm.cfg.match_k)
+    (cm.corpus[start + gram].to_u64(), w, len)
+}
+
+/// One counting pass over data[start..start+len]. Match-index positions
+/// are corpus_base + local position. If keep_corpus (train_on only), the
+/// data becomes the match corpus.
+pub fn Codemix.train_on_range(mut cm: Codemix, data: [u8], start: u64, len: u64, corpus_base: u64) {
+    cm.reset_context()
+    let gram = cm.cfg.match_gram
+    for local in 0u64..len {
+        let pos = start + local
+        let b = data[pos]
+        if cm.cfg.mixer_on && cm.train_bytes + local >= cm.cfg.mixer_warmup {
+            cm.mixer_update(b)
+        }
+        cm.update_counts(b)
+        // Delayed match insertion: index the context gram only once its
+        // continuation byte (b) is known, so a lookup can never return
+        // the current context itself as its own match.
+        if cm.cfg.match_on && gram > 0 && gram <= 8 && local >= gram && cm.hist_len >= gram {
+            let key = if gram >= 8 { cm.hist } else { cm.hist & ((1u64 << (8 * gram)) - 1) }
+            cm_match_insert(mut cm, key, corpus_base + local - gram)
+        }
+        cm.feed_context(b)
+    }
+    cm.train_bytes += len
+    cm.reset_context()
+}
+
+pub fn Codemix.train_on(mut cm: Codemix, data: [u8], keep_corpus: bool) {
+    if keep_corpus {
+        let cp: Vec<u8> = []
+        for i in 0u64..data.len() { cp.push(data[i]) }
+        cm.corpus = cp
+        cm.train_len = data.len()
+    }
+    cm.train_on_range(data, 0, data.len(), 0)
+}
+
+priv fn cm_smooth(cfg: CodemixCfg, c_in: f64, n: f64, d: f64, p_lower: f64) -> f64 {
+    if n <= 0.0 { return p_lower }
+    // Bounded-table eviction can make stored counts inconsistent
+    // (pair count > context total after the context entry was evicted
+    // and reinserted). Clamp so a probability can never exceed 1:
+    // without this, small tables artificially inflate scalar probs.
+    let c = if c_in > n { n } else { c_in }
+    let p = 0.0f64
+    if cfg.smooth == 1 {
+        let disc = cfg.discount
+        let kept = if c > disc { c - disc } else { 0.0 }
+        let lam = disc * d / n
+        let lam_c = if lam > 1.0 { 1.0 } else { lam }
+        p = kept / n + lam_c * p_lower
+    } else {
+        // Witten-Bell
+        p = (c + d * p_lower) / (n + d)
+    }
+    if p > 1.0 { 1.0 } else if p < 0.0 { 0.0 } else { p }
+}
+
+/// (count of byte b, context total, context distinct) for one expert.
+@overflow(wrap)
+priv fn cm_expert_stats(cm: Codemix, ei: u64, b: u8) -> (f64, f64, f64) {
+    let kind = cm.kinds[ei]
+    if kind == CM_DENSE0 {
+        return (cm.dense0[b.to_u64()].to_f64(), cm.dense0_total.to_f64(), cm.dense0_distinct.to_f64())
+    }
+    if kind == CM_DENSE1 {
+        if cm.hist_len < 1 { return (0.0, 0.0, 0.0) }
+        let ctx = cm.hist & 255u64
+        return (cm.dense1[ctx * 256 + b.to_u64()].to_f64(),
+                cm.dense1_total[ctx].to_f64(), cm.dense1_distinct[ctx].to_f64())
+    }
+    let (key, active) = cm_expert_key(cm, ei)
+    if !active { return (0.0, 0.0, 0.0) }
+    let (_ci, cfound, centry) = cm_find(cm, ei, key, CM_CTX_SALT)
+    if !cfound { return (0.0, 0.0, 0.0) }
+    let pair_key = key * 257u64 + b.to_u64()
+    let (_pi, pfound, pentry) = cm_find(cm, ei, pair_key, CM_PAIR_SALT)
+    let c = if pfound { cm_entry_cnt(pentry).to_f64() } else { 0.0 }
+    (c, cm_entry_cnt(centry).to_f64(), cm_entry_aux(centry).to_f64())
+}
+
+/// Chain probability of byte b after each expert (expert e smoothed
+/// toward expert e-1). The mixer combines these; without the mixer the
+/// last entry is the plain interpolated model.
+pub fn Codemix.expert_probs(cm: Codemix, b: u8) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let p = 1.0f64 / 256.0
+    for ei in 0u64..cm.kinds.len() {
+        let (c, n, d) = cm_expert_stats(cm, ei, b)
+        p = cm_smooth(cm.cfg, c, n, d, p)
+        out.push(p)
+    }
+    out
+}
+
+/// Mixer bucket (PAQ-style secondary context): word-start x long-match,
+/// optionally x line-start. Bucket count 1 = single global weight set.
+pub fn Codemix.mixer_bucket(cm: Codemix, match_len: u64) -> u64 {
+    if cm.cfg.mixer_buckets <= 1 { return 0 }
+    let idx = 0u64
+    if cm.cur_word_len == 0 { idx += 1 }
+    if match_len >= 12 { idx += 2 }
+    if cm.cfg.mixer_buckets >= 8 && cm.hist_len > 0 && cm.byte_back(0) == 10u8 { idx += 4 }
+    if idx >= cm.cfg.mixer_buckets { cm.cfg.mixer_buckets - 1 } else { idx }
+}
+
+pub fn Codemix.mixer_weights(cm: Codemix, bucket: u64) -> Vec<f64> {
+    let n = cm.kinds.len()
+    let base = bucket * n
+    let mx = cm.theta[base]
+    for i in 1u64..n { if cm.theta[base + i] > mx { mx = cm.theta[base + i] } }
+    let w: Vec<f64> = []
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let e = std.f64.exp(cm.theta[base + i] - mx)
+        w.push(e)
+        sum += e
+    }
+    for i in 0u64..w.len() { w[i] = w[i] / sum }
+    w
+}
+
+/// Online logistic mixing update (PAQ-style): theta moves toward experts
+/// that assigned higher probability to the byte that actually occurred.
+/// This is the only gradient-fitted component in codemix (~10 scalars),
+/// trained prequentially during the counting pass and disclosed as such.
+pub fn Codemix.mixer_update(mut cm: Codemix, b: u8) {
+    let probs = cm.expert_probs(b)
+    let (_pred, _mw, mlen) = cm.match_predict()
+    let bucket = cm.mixer_bucket(mlen)
+    let w = cm.mixer_weights(bucket)
+    let mix = 0.0f64
+    for i in 0u64..probs.len() { mix += w[i] * probs[i] }
+    if mix <= 0.0 { return }
+    // lr decays with updates so late (mature-count) evidence dominates
+    // the final weights without early noise freezing them.
+    let t = cm.mixer_updates.to_f64()
+    let lr = cm.cfg.mixer_lr / (1.0 + t / cm.cfg.mixer_decay)
+    let base = bucket * cm.kinds.len()
+    for i in 0u64..probs.len() {
+        cm.theta[base + i] += lr * w[i] * (probs[i] / mix - 1.0)
+    }
+    cm.mixer_updates += 1
+}
+
+/// Probability of byte b under current context.
+/// Returns (p, match_weight, match_len).
+pub fn Codemix.prob(cm: Codemix, b: u8) -> (f64, f64, u64) {
+    let probs = cm.expert_probs(b)
+    let (pred, mw, len) = cm.match_predict()
+    let p = probs[probs.len() - 1]
+    if cm.cfg.mixer_on {
+        let w = cm.mixer_weights(cm.mixer_bucket(len))
+        p = 0.0
+        for i in 0u64..probs.len() { p += w[i] * probs[i] }
+    }
+    if mw > 0.0 {
+        let eps = 0.001f64
+        let q = if b.to_u64() == pred { 1.0 - eps } else { eps / 255.0 }
+        p = (1.0 - mw) * p + mw * q
+    }
+    (p, mw, len)
+}
+
+/// Full next-byte distribution under current context (sums to 1).
+@overflow(wrap)
+pub fn Codemix.distribution(cm: Codemix) -> Vec<f64> {
+    let probs: Vec<f64> = []
+    for _i in 0u64..256 { probs.push(1.0 / 256.0) }
+    let expert_dists: Vec<Vec<f64>> = []
+    for ei in 0u64..cm.kinds.len() {
+        let kind = cm.kinds[ei]
+        // Context total/distinct once, then counts for all bytes.
+        let n = 0.0f64
+        let d = 0.0f64
+        let key = 0u64
+        let active = true
+        if kind == CM_DENSE0 {
+            n = cm.dense0_total.to_f64()
+            d = cm.dense0_distinct.to_f64()
+        } else if kind == CM_DENSE1 {
+            if cm.hist_len < 1 { active = false } else {
+                let ctx = cm.hist & 255u64
+                n = cm.dense1_total[ctx].to_f64()
+                d = cm.dense1_distinct[ctx].to_f64()
+                key = ctx
+            }
+        } else {
+            let (k, act) = cm_expert_key(cm, ei)
+            key = k
+            active = act
+            if act {
+                let (_ci, cfound, centry) = cm_find(cm, ei, key, CM_CTX_SALT)
+                if cfound {
+                    n = cm_entry_cnt(centry).to_f64()
+                    d = cm_entry_aux(centry).to_f64()
+                } else {
+                    active = false
+                }
+            }
+        }
+        if !active || n <= 0.0 {
+            expert_dists.push(probs.clone())
+            continue
+        }
+        for b in 0u64..256 {
+            let c = 0.0f64
+            if kind == CM_DENSE0 {
+                c = cm.dense0[b].to_f64()
+            } else if kind == CM_DENSE1 {
+                c = cm.dense1[key * 256 + b].to_f64()
+            } else {
+                let pair_key = key * 257u64 + b
+                let (_pi, pfound, pentry) = cm_find(cm, ei, pair_key, CM_PAIR_SALT)
+                if pfound { c = cm_entry_cnt(pentry).to_f64() }
+            }
+            probs[b] = cm_smooth(cm.cfg, c, n, d, probs[b])
+        }
+        expert_dists.push(probs.clone())
+    }
+    let (pred0, _mw0, mlen0) = cm.match_predict()
+    if cm.cfg.mixer_on {
+        let wts = cm.mixer_weights(cm.mixer_bucket(mlen0))
+        for b in 0u64..256 {
+            let acc = 0.0f64
+            for ei in 0u64..expert_dists.len() { acc += wts[ei] * expert_dists[ei][b] }
+            probs[b] = acc
+        }
+    }
+    let pred = pred0
+    let w = _mw0
+    if w > 0.0 {
+        let eps = 0.001f64
+        for b in 0u64..256 {
+            let q = if b == pred { 1.0 - eps } else { eps / 255.0 }
+            probs[b] = (1.0 - w) * probs[b] + w * q
+        }
+    }
+    let sum = 0.0f64
+    for b in 0u64..256 { sum += probs[b] }
+    if sum > 0.0 {
+        for b in 0u64..256 { probs[b] = probs[b] / sum }
+    }
+    probs
+}
+
+pub struct CmEval {
+    pub nats_per_byte: f64
+    pub bytes: u64
+    pub match_hit_rate: f64
+    pub mean_match_w: f64
+    pub seconds: f64
+}
+
+/// Sequential eval over data. adapt=false: frozen counts/index.
+/// adapt=true: prequential online update after scoring each byte
+/// (counts + match index + corpus append; disclosed as online learning).
+pub fn Codemix.eval_on(mut cm: Codemix, data: [u8], adapt: bool) -> CmEval {
+    // Drop any previously appended adaptive corpus tail.
+    if cm.corpus.len() > cm.train_len {
+        cm.corpus.truncate(cm.train_len)
+        for i in 0u64..cm.match_slots.len() {
+            let e = cm.match_slots[i]
+            if e != 0 && (e & 0xFFFFFFFFu64) - 1 >= cm.train_len {
+                cm.match_slots[i] = 0
+            }
+        }
+    }
+    cm.reset_context()
+    let t0 = std.perf.now_ns()
+    let total = 0.0f64
+    let hits = 0u64
+    let w_sum = 0.0f64
+    let gram = cm.cfg.match_gram
+    for pos in 0u64..data.len() {
+        let b = data[pos]
+        let (p, w, _len) = cm.prob(b)
+        total += -std.f64.ln(std.f64.max(p, 1.0e-12))
+        if w > 0.0 { hits += 1 }
+        w_sum += w
+        if adapt {
+            let corpus_pos = cm.corpus.len()
+            if cm.cfg.mixer_on { cm.mixer_update(b) }
+            cm.update_counts(b)
+            // Delayed insertion (see train_on): context gram before b,
+            // continuation is b at corpus_pos.
+            if cm.cfg.match_on && gram > 0 && gram <= 8 && corpus_pos >= gram
+                && cm.hist_len >= gram {
+                let key = if gram >= 8 { cm.hist } else { cm.hist & ((1u64 << (8 * gram)) - 1) }
+                cm_match_insert(mut cm, key, corpus_pos - gram)
+            }
+            cm.corpus.push(b)
+            cm.feed_context(b)
+        } else {
+            cm.feed_context(b)
+        }
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let n = data.len()
+    CmEval {
+        nats_per_byte: if n > 0 { total / n.to_f64() } else { 0.0 },
+        bytes: n,
+        match_hit_rate: if n > 0 { hits.to_f64() / n.to_f64() } else { 0.0 },
+        mean_match_w: if n > 0 { w_sum / n.to_f64() } else { 0.0 },
+        seconds: secs,
+    }
+}
+
+/// Generate n bytes after prompt. temp<=0.01 is greedy. Context advances
+/// with generated bytes; counts/index stay frozen.
+pub fn Codemix.generate(mut cm: Codemix, prompt: str, n: u64, temp: f64, seed: u64) -> str {
+    cm.reset_context()
+    let pbytes = std.bytes.of_str(prompt)
+    for i in 0u64..pbytes.len() { cm.feed_context(pbytes[i]) }
+    let rng = std.rand.seeded(seed)
+    let out: Vec<u8> = []
+    for i in 0u64..pbytes.len() { out.push(pbytes[i]) }
+    for _step in 0u64..n {
+        let probs = cm.distribution()
+        let next = 0u64
+        if temp <= 0.01 {
+            for b in 1u64..256 {
+                if probs[b] > probs[next] { next = b }
+            }
+        } else {
+            let weights: Vec<f64> = []
+            let sum = 0.0f64
+            for b in 0u64..256 {
+                let w = std.f64.pow(std.f64.max(probs[b], 1.0e-12), 1.0 / temp)
+                weights.push(w)
+                sum += w
+            }
+            let draw = rng.unit() * sum
+            let acc = 0.0f64
+            next = 255
+            for b in 0u64..256 {
+                acc += weights[b]
+                if draw <= acc { next = b; break }
+            }
+        }
+        out.push(next.to_u8())
+        cm.feed_context(next.to_u8())
+    }
+    std.bytes.Bytes.from_vec(move out).into_str_lossy()
+}
+
+pub fn Codemix.occupied(cm: Codemix) -> u64 {
+    let total = cm.match_used
+    for i in 0u64..cm.used.len() { total += cm.used[i] }
+    total
+}
+
+pub fn Codemix.total_evictions(cm: Codemix) -> u64 {
+    let total = 0u64
+    for i in 0u64..cm.evictions.len() { total += cm.evictions[i] }
+    total
+}
+
+/// Exact CMIX1 serialized size (occupied entries only) without writing.
+pub fn Codemix.serialized_bytes(cm: Codemix) -> u64 {
+    let header = 5 + 15 * 8 + cm.theta.len() * 8 + 8
+    let dense = (3 + 256 + 65536 + 256 + 256) * 8
+    let tables = cm.kinds.len() * 8 + cm.occupied() * 12
+    header + dense + tables + 8 + cm.corpus.len() + 8
+}
+
+/// Estimated resident bytes: packed slots + match index + corpus + dense.
+pub fn Codemix.ram_bytes(cm: Codemix) -> u64 {
+    cm.slots.len() * 8 + cm.match_slots.len() * 8 + cm.corpus.len()
+        + (256 + 65536 + 512) * 8 + 4096
+}
+
+/// Serialized size / save format CMIX1: header (config), dense counts,
+/// occupied table entries as (slot_index u32, entry u64) per expert,
+/// occupied match entries likewise, corpus verbatim, u64 checksum
+/// (sum of all stored entries + corpus bytes). Only occupied entries are
+/// stored, so disk size tracks distinct contexts, not table capacity.
+@overflow(wrap)
+pub fn Codemix.save(cm: Codemix, path: str) needs { std.sys.Fs } fails { CheckpointError } {
+    let out: Vec<u8> = []
+    let magic = std.bytes.of_str("CMIX1")
+    for i in 0u64..5 { out.push(magic[i]) }
+    push_u64le(mut out, cm.cfg.max_order)
+    push_u64le(mut out, cm.cfg.smooth)
+    push_u64le(mut out, (cm.cfg.discount * 1000000.0).to_u64())
+    push_u64le(mut out, if cm.cfg.match_on { 1 } else { 0 })
+    push_u64le(mut out, cm.cfg.match_gram)
+    push_u64le(mut out, (cm.cfg.match_k * 1000000.0).to_u64())
+    push_u64le(mut out, (cm.cfg.match_max_w * 1000000.0).to_u64())
+    push_u64le(mut out, cm.cfg.match_min)
+    push_u64le(mut out, if cm.cfg.word_on { 1 } else { 0 })
+    push_u64le(mut out, cm.cfg.sparse)
+    push_u64le(mut out, cm.cfg.scale)
+    push_u64le(mut out, if cm.cfg.mixer_on { 1 } else { 0 })
+    push_u64le(mut out, (cm.cfg.mixer_lr * 1000000.0).to_u64())
+    push_u64le(mut out, cm.cfg.mixer_buckets)
+    push_u64le(mut out, if cm.cfg.word2_on { 1 } else { 0 })
+    push_u64le(mut out, cm.cfg.mixer_decay.to_u64())
+    push_u64le(mut out, cm.mixer_updates)
+    for i in 0u64..cm.theta.len() {
+        push_u64le(mut out, ((cm.theta[i] + 100.0) * 1000000.0).to_u64())
+    }
+    push_u64le(mut out, cm.train_bytes)
+    push_u64le(mut out, cm.dense0_total)
+    push_u64le(mut out, cm.dense0_distinct)
+    for i in 0u64..256 { push_u64le(mut out, cm.dense0[i]) }
+    for i in 0u64..65536 { push_u64le(mut out, cm.dense1[i]) }
+    for i in 0u64..256 { push_u64le(mut out, cm.dense1_total[i]) }
+    for i in 0u64..256 { push_u64le(mut out, cm.dense1_distinct[i]) }
+    let checksum = 0u64
+    for ei in 0u64..cm.kinds.len() {
+        push_u64le(mut out, cm.used[ei])
+        if cm.table_mask[ei] == 0 { continue }
+        let off = cm.table_off[ei]
+        let size = cm.table_mask[ei] + 1
+        for s in 0u64..size {
+            let e = cm.slots[off + s]
+            if e != 0 {
+                push_u32le(mut out, s)
+                push_u64le(mut out, e)
+                checksum += e
+            }
+        }
+    }
+    push_u64le(mut out, cm.match_used)
+    for s in 0u64..cm.match_slots.len() {
+        let e = cm.match_slots[s]
+        if e != 0 {
+            push_u32le(mut out, s)
+            push_u64le(mut out, e)
+            checksum += e
+        }
+    }
+    push_u64le(mut out, cm.corpus.len())
+    for i in 0u64..cm.corpus.len() {
+        out.push(cm.corpus[i])
+        checksum += cm.corpus[i].to_u64()
+    }
+    push_u64le(mut out, checksum)
+    try { std.sys.Fs.write(path, out)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write codemix $path" },
+    }
+}
+
+priv fn cm_read_u64(data: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for s in 0u64..8 { v |= data[at + s].to_u64() << (s * 8) }
+    v
+}
+
+@overflow(wrap)
+pub fn Codemix.load(path: str) -> Codemix needs { std.sys.Fs } fails { CheckpointError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read codemix $path" },
+    }
+    if data.len() < 5 || data[0] != 67u8 || data[1] != 77u8 || data[2] != 73u8
+        || data[3] != 88u8 || data[4] != 49u8 {
+        fail CheckpointError { message: "bad codemix magic: $path" }
+    }
+    let at = 5u64
+    let cfg = CodemixCfg {
+        max_order: cm_read_u64(data, at),
+        smooth: cm_read_u64(data, at + 8),
+        discount: cm_read_u64(data, at + 16).to_f64() / 1000000.0,
+        match_on: cm_read_u64(data, at + 24) != 0,
+        match_gram: cm_read_u64(data, at + 32),
+        match_k: cm_read_u64(data, at + 40).to_f64() / 1000000.0,
+        match_max_w: cm_read_u64(data, at + 48).to_f64() / 1000000.0,
+        match_min: cm_read_u64(data, at + 56),
+        word_on: cm_read_u64(data, at + 64) != 0,
+        sparse: cm_read_u64(data, at + 72),
+        scale: cm_read_u64(data, at + 80),
+        mixer_on: cm_read_u64(data, at + 88) != 0,
+        mixer_lr: cm_read_u64(data, at + 96).to_f64() / 1000000.0,
+        mixer_warmup: 0,
+        mixer_buckets: cm_read_u64(data, at + 104),
+        word2_on: cm_read_u64(data, at + 112) != 0,
+        mixer_decay: cm_read_u64(data, at + 120).to_f64(),
+    }
+    at += 128
+    let cm = Codemix.new(cfg)
+    cm.mixer_updates = cm_read_u64(data, at); at += 8
+    for i in 0u64..cm.theta.len() {
+        cm.theta[i] = cm_read_u64(data, at).to_f64() / 1000000.0 - 100.0
+        at += 8
+    }
+    cm.train_bytes = cm_read_u64(data, at); at += 8
+    cm.dense0_total = cm_read_u64(data, at); at += 8
+    cm.dense0_distinct = cm_read_u64(data, at); at += 8
+    for i in 0u64..256 { cm.dense0[i] = cm_read_u64(data, at); at += 8 }
+    for i in 0u64..65536 { cm.dense1[i] = cm_read_u64(data, at); at += 8 }
+    for i in 0u64..256 { cm.dense1_total[i] = cm_read_u64(data, at); at += 8 }
+    for i in 0u64..256 { cm.dense1_distinct[i] = cm_read_u64(data, at); at += 8 }
+    let checksum = 0u64
+    for ei in 0u64..cm.kinds.len() {
+        let count = cm_read_u64(data, at); at += 8
+        cm.used[ei] = count
+        if cm.table_mask[ei] == 0 { continue }
+        let off = cm.table_off[ei]
+        for _j in 0u64..count {
+            let s = read_u32le(data, at); at += 4
+            let e = cm_read_u64(data, at); at += 8
+            cm.slots[off + s] = e
+            checksum += e
+        }
+    }
+    let mcount = cm_read_u64(data, at); at += 8
+    cm.match_used = mcount
+    for _j in 0u64..mcount {
+        let s = read_u32le(data, at); at += 4
+        let e = cm_read_u64(data, at); at += 8
+        cm.match_slots[s] = e
+        checksum += e
+    }
+    let clen = cm_read_u64(data, at); at += 8
+    let corpus: Vec<u8> = []
+    for i in 0u64..clen {
+        corpus.push(data[at + i])
+        checksum += data[at + i].to_u64()
+    }
+    at += clen
+    cm.corpus = corpus
+    cm.train_len = clen
+    if cm_read_u64(data, at) != checksum {
+        fail CheckpointError { message: "codemix checksum mismatch: $path" }
+    }
+    cm.reset_context()
+    cm
+}
+
+priv fn cm_cfg_from_args(args: [str]) -> CodemixCfg {
+    let cfg = CodemixCfg.default()
+    cfg.max_order = flag_u64(args, "--order", cfg.max_order)
+    let smooth = flag(args, "--smooth", "")
+    if smooth == "abs" { cfg.smooth = 1 } else if smooth == "wb" { cfg.smooth = 0 }
+    cfg.discount = flag_f64(args, "--discount", cfg.discount)
+    if has_flag(args, "--no-match") { cfg.match_on = false }
+    cfg.match_gram = flag_u64(args, "--match-gram", cfg.match_gram)
+    cfg.match_k = flag_f64(args, "--match-k", cfg.match_k)
+    cfg.match_max_w = flag_f64(args, "--match-max-w", cfg.match_max_w)
+    cfg.match_min = flag_u64(args, "--match-min", cfg.match_min)
+    if has_flag(args, "--no-word") { cfg.word_on = false }
+    cfg.sparse = flag_u64(args, "--sparse", cfg.sparse)
+    let scale = flag(args, "--scale", "")
+    if scale == "M" { cfg.scale = 1 } else if scale == "L" { cfg.scale = 2 } else if scale == "tiny" { cfg.scale = 3 } else if scale == "S" { cfg.scale = 0 } else if scale == "XS" { cfg.scale = 4 } else if scale == "XXS" { cfg.scale = 5 } else if scale == "XXXS" { cfg.scale = 6 } else if scale == "XL" { cfg.scale = 7 }
+    if has_flag(args, "--no-mixer") { cfg.mixer_on = false }
+    cfg.mixer_lr = flag_f64(args, "--mixer-lr", cfg.mixer_lr)
+    cfg.mixer_warmup = flag_u64(args, "--mixer-warmup", cfg.mixer_warmup)
+    cfg.mixer_buckets = flag_u64(args, "--mixer-buckets", cfg.mixer_buckets)
+    cfg.mixer_decay = flag_f64(args, "--mixer-decay", cfg.mixer_decay)
+    if has_flag(args, "--no-word2") { cfg.word2_on = false }
+    cfg
+}
+
+priv fn cm_print_eval(mode: str, ev: CmEval) needs { std.sys.Stdio } fails { CliError } {
+    let bps = if ev.seconds > 0.0 { ev.bytes.to_f64() / ev.seconds } else { 0.0 }
+    out("eval mode=$mode bytes=${ev.bytes} nats_per_byte=${fmt_f64(ev.nats_per_byte, 4)} bpb=${fmt_f64(ev.nats_per_byte / 0.6931471805599453, 4)} seconds=${fmt_f64(ev.seconds, 3)} bytes_per_sec=${fmt_f64(bps, 1)} match_hit_rate=${fmt_f64(ev.match_hit_rate, 4)} mean_match_w=${fmt_f64(ev.mean_match_w, 4)}\n")?
+}
+
+/// Hybrid check: arithmetic mixture w*P_neural_byte + (1-w)*P_codemix,
+/// scored sequentially on the same bytes. Neural checkpoint is loaded
+/// read-only and never written. Prints codemix-only, neural-only and the
+/// mixture NLL for w in 0.05..0.95 so the sweep is fully visible.
+priv fn cm_hybrid(mut cm: Codemix, model_path: str, data: [u8], only_w: f64) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let loaded = load_or_fail(model_path)?
+    let m = loaded.model
+    if m.cfg.vocab != 256 {
+        fail CliError { message: "hybrid needs a byte (vocab=256) neural checkpoint; BPE token probs have no exact byte distribution" }
+    }
+    if data.len() < 2 { fail CliError { message: "hybrid slice too small" } }
+    cm.reset_context()
+    let state = zeros(m.cfg.layers * m.cfg.d)
+    let t0 = std.perf.now_ns()
+    // Prime both models with byte 0; score bytes 1..end.
+    cm.feed_context(data[0])
+    let logits = rt_decode_step(m, data[0], mut state)
+    let p_code: Vec<f64> = []
+    let p_neural: Vec<f64> = []
+    for pos in 1u64..data.len() {
+        let b = data[pos]
+        let (pc, _w, _len) = cm.prob(b)
+        let mx = logits[0]
+        for i in 1u64..256 { if logits[i] > mx { mx = logits[i] } }
+        let sum = 0.0f64
+        for i in 0u64..256 { sum += std.f64.exp((logits[i] - mx).to_f64()) }
+        let pn = std.f64.exp((logits[b.to_u64()] - mx).to_f64()) / sum
+        p_code.push(pc)
+        p_neural.push(pn)
+        cm.feed_context(b)
+        logits = rt_decode_step(m, b, mut state)
+    }
+    let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+    let n = p_code.len()
+    let w = 0.0f64
+    while w <= 1.001 {
+        let total = 0.0f64
+        for i in 0u64..n {
+            let p = w * p_neural[i] + (1.0 - w) * p_code[i]
+            total += -std.f64.ln(std.f64.max(p, 1.0e-12))
+        }
+        if only_w < 0.0 || (w > only_w - 0.001 && w < only_w + 0.001) {
+            out("hybrid w_neural=${fmt_f64(w, 2)} nats_per_byte=${fmt_f64(total / n.to_f64(), 4)} bytes_scored=$n seconds=${fmt_f64(secs, 1)}\n")?
+        }
+        w += 0.05
+    }
+}
+
+pub fn cmd_codemix(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let cfg = cm_cfg_from_args(args)
+    let load_path = flag(args, "--load", "")
+    let cm = Codemix.new(cfg)
+    if load_path.len() > 0 {
+        let t0 = std.perf.now_ns()
+        cm = try { Codemix.load(load_path)? } catch {
+            CheckpointError { message } => fail CliError { message: message },
+        }
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("codemix loaded=$load_path train_bytes=${cm.train_bytes} occupied=${cm.occupied()} ram_bytes_est=${cm.ram_bytes()} load_seconds=${fmt_f64(secs, 3)}\n")?
+    } else {
+        let data_path = flag(args, "--data", "data/babylm/babylm-mix.txt")
+        let data = read_data(data_path)?
+        let train_offset = flag_u64(args, "--train-offset", 0)
+        let train_bytes_flag = flag_u64(args, "--train-bytes", 0)
+        let avail = data.len() - train_offset
+        let take = if train_bytes_flag == 0 || train_bytes_flag > avail { avail } else { train_bytes_flag }
+        let skip_start = flag_u64(args, "--skip-start", 0)
+        let skip_len = flag_u64(args, "--skip-len", 0)
+        let t0 = std.perf.now_ns()
+        if skip_len > 0 && skip_start > train_offset && skip_start + skip_len < train_offset + take {
+            // Dev-exclusion training: two segments of the file, context
+            // reset between, corpus concatenated with a newline separator.
+            // Match positions are corpus-global via corpus_base offsets.
+            let seg1_len = skip_start - train_offset
+            let seg2_start = skip_start + skip_len
+            let seg2_len = train_offset + take - seg2_start
+            let corpus: Vec<u8> = []
+            for i in 0u64..seg1_len { corpus.push(data[train_offset + i]) }
+            corpus.push(10u8)
+            for i in 0u64..seg2_len { corpus.push(data[seg2_start + i]) }
+            cm.corpus = corpus
+            cm.train_len = cm.corpus.len()
+            cm.train_on_range(data, train_offset, seg1_len, 0)
+            cm.train_on_range(data, seg2_start, seg2_len, seg1_len + 1)
+            let gram = cm.cfg.match_gram
+            for pos in 0u64..cm.corpus.len() {
+                if cm.cfg.match_on && gram > 0 && gram <= 8 && pos >= gram && cm.hist_len >= gram {
+                    let key = if gram >= 8 { cm.hist } else { cm.hist & ((1u64 << (8 * gram)) - 1) }
+                    cm_match_insert(mut cm, key, pos - gram)
+                }
+                cm.feed_context(cm.corpus[pos])
+            }
+            cm.reset_context()
+        } else {
+            let train_data = data.slice(train_offset, train_offset + take)
+            cm.train_on(train_data, true)
+        }
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("codemix data=$data_path train_offset=$train_offset train_bytes=${cm.train_bytes} build_seconds=${fmt_f64(secs, 3)} build_bytes_per_sec=${fmt_f64(cm.train_bytes.to_f64() / secs, 1)} order=${cfg.max_order} smooth=${cfg.smooth} discount=${fmt_f64(cfg.discount, 3)} match=${cfg.match_on} match_gram=${cfg.match_gram} match_k=${fmt_f64(cfg.match_k, 2)} match_max_w=${fmt_f64(cfg.match_max_w, 3)} word=${cfg.word_on} sparse=${cfg.sparse} scale=${cfg.scale} table_slots=${cm.slots.len()} match_slots=${cm.match_slots.len()} occupied=${cm.occupied()} evictions=${cm.total_evictions()} ram_bytes_est=${cm.ram_bytes()} serialized_bytes=${cm.serialized_bytes()}\n")?
+    }
+    {
+        let wts = cm.mixer_weights(0)
+        for ei in 0u64..cm.kinds.len() {
+            out("expert idx=$ei kind=${cm.kinds[ei]} param=${cm.params[ei]} used=${cm.used[ei]} evictions=${cm.evictions[ei]} mixer_w=${fmt_f64(wts[ei], 4)} theta=${fmt_f64(cm.theta[ei], 3)}\n")?
+        }
+        out("mixer on=${cfg.mixer_on} lr=${fmt_f64(cfg.mixer_lr, 4)} updates=${cm.mixer_updates}\n")?
+    }
+    let save_path = flag(args, "--save", "")
+    if save_path.len() > 0 {
+        let t0 = std.perf.now_ns()
+        try { cm.save(save_path)? } catch {
+            CheckpointError { message } => fail CliError { message: message },
+        }
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("codemix saved=$save_path save_seconds=${fmt_f64(secs, 3)}\n")?
+    }
+    let eval_path = flag(args, "--eval-data", "")
+    if eval_path.len() > 0 {
+        let edata = read_data(eval_path)?
+        let eval_offset = flag_u64(args, "--eval-offset", 0)
+        let eval_bytes_flag = flag_u64(args, "--eval-bytes", 0)
+        let eavail = edata.len() - eval_offset
+        let etake = if eval_bytes_flag == 0 || eval_bytes_flag > eavail { eavail } else { eval_bytes_flag }
+        let slice = edata.slice(eval_offset, eval_offset + etake)
+        let mode = flag(args, "--eval-mode", "both")
+        if mode == "frozen" || mode == "both" {
+            let ev = cm.eval_on(slice, false)
+            cm_print_eval("frozen", ev)?
+        }
+
+        if has_flag(args, "--match-sweep") {
+            // Match knobs affect only scoring, not counts/index: sweep on
+            // this same built model over the eval slice (dev use).
+            let saved_k = cm.cfg.match_k
+            let saved_w = cm.cfg.match_max_w
+            let saved_min = cm.cfg.match_min
+            let ks: Vec<f64> = [2.0, 4.0, 8.0, 16.0, 32.0, 64.0]
+            let ws: Vec<f64> = [0.5, 0.8, 0.95]
+            let mins: Vec<u64> = [8, 12, 16]
+            cm.cfg.match_on = false
+            let ev0 = cm.eval_on(slice, false)
+            out("matchsweep off nats_per_byte=${fmt_f64(ev0.nats_per_byte, 4)}\n")?
+            cm.cfg.match_on = true
+            for ki in 0u64..ks.len() {
+                for wi in 0u64..ws.len() {
+                    for mi in 0u64..mins.len() {
+                        cm.cfg.match_k = ks[ki]
+                        cm.cfg.match_max_w = ws[wi]
+                        cm.cfg.match_min = mins[mi]
+                        let ev = cm.eval_on(slice, false)
+                        out("matchsweep k=${fmt_f64(ks[ki], 1)} max_w=${fmt_f64(ws[wi], 2)} min=${mins[mi]} nats_per_byte=${fmt_f64(ev.nats_per_byte, 4)} hit=${fmt_f64(ev.match_hit_rate, 4)} mean_w=${fmt_f64(ev.mean_match_w, 4)}\n")?
+                    }
+                }
+            }
+            cm.cfg.match_k = saved_k
+            cm.cfg.match_max_w = saved_w
+            cm.cfg.match_min = saved_min
+        }
+        let hybrid_model = flag(args, "--hybrid-model", "")
+        if hybrid_model.len() > 0 {
+            let hbytes = flag_u64(args, "--hybrid-bytes", 65536)
+            let htake = if hbytes < slice.len() { hbytes } else { slice.len() }
+            cm_hybrid(mut cm, hybrid_model, slice.slice(0, htake), flag_f64(args, "--hybrid-w", -1.0))?
+        }
+        if mode == "adapt" || mode == "both" {
+            // Adapt last: it mutates counts/index, so frozen and hybrid
+            // scoring above must run on the un-adapted model.
+            let ev = cm.eval_on(slice, true)
+            cm_print_eval("adapt", ev)?
+        }
+    }
+    let gen_n = flag_u64(args, "--generate", 0)
+    if gen_n > 0 {
+        let prompt = flag(args, "--prompt", "Hello, how are you?\n")
+        let temp = flag_f64(args, "--temp", 0.0)
+        let seed = flag_u64(args, "--seed", 7)
+        let t0 = std.perf.now_ns()
+        let text = cm.generate(prompt, gen_n, temp, seed)
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9
+        out("generate prompt=\"$prompt\" n=$gen_n temp=${fmt_f64(temp, 2)} seed=$seed seconds=${fmt_f64(secs, 3)} bytes_per_sec=${fmt_f64(gen_n.to_f64() / secs, 1)}\n")?
+        out("$text\n")?
+    }
+}

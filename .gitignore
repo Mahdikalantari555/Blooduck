@@ -4,3 +4,5 @@ models/*.bin
 models/*.anchor
 models/*.prelearn
 data/babylm/
+models/*.state
+models/*.cmix

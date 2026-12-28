@@ -12,7 +12,7 @@ usage:
               [--learn|--no-learn] [--learn-steps N] [--learn-lr F] [--learn-surprise F]
               [--learn-trust F] [--learn-probe-max-worsen F] [--learn-answer] [--probe-data FILE]
   blooduck agent --reset-learn [--model PATH] [--state PATH]   # restore pre-learn checkpoint, learning off
-  blooduck decide --context TEXT (--option A --option B | --options 'A|B|C') [--model PATH] [--memory PATH] [--memory-weight F] [--margin F] [--max-nll F]
+  blooduck decide --context TEXT (--option A --option B | --options 'A|B|C') [--model PATH] [--memory PATH] [--memory-weight F] [--memory-gate F] [--margin F] [--max-nll F]
   blooduck eval --data FILE [--model PATH]
   blooduck generate [--model PATH] [--prompt TEXT] [-n N] [--temp F] [--seed N]
   blooduck teach --text TEXT [--model PATH] [--memory PATH] [--lr F]
@@ -25,6 +25,17 @@ usage:
   blooduck env-plan [--steps N] [--episodes N] [--seed N]
   blooduck experiment NAME [--out FILE] [--seed N]
   blooduck demo
+  blooduck bpe-train [--data FILE] [--out models/bpe2048.txt] [--vocab 2048] [--sample-bytes N]
+  blooduck init --vocab 2048 --d 320 --layers 4 --k 128 --model models/blooduck-bpe.bin
+  blooduck stream-bpe --data FILE [--model PATH] [--bpe PATH] [--state PATH] [--resume] [--max-bytes N] [--eval-data FILE] [--jepa-aux F] [--sigreg F]
+  blooduck generate-bpe [--model PATH] [--bpe PATH] [--prompt TEXT] [-n TOKENS] [--temp F]
+  blooduck decide-bpe --context TEXT --option A --option B [--model PATH] [--bpe PATH] [--memory PATH] [--memory-weight F] [--memory-gate F] [--margin F] [--max-nll F] [--no-memory]
+  blooduck codemix [--data FILE] [--train-bytes N] [--train-offset N] [--skip-start N --skip-len N]
+              [--eval-data FILE] [--eval-bytes N] [--eval-offset N] [--eval-mode frozen|adapt|both]
+              [--order N] [--smooth wb|abs] [--discount F] [--no-match] [--match-gram N] [--match-k F]
+              [--match-max-w F] [--match-min N] [--no-word] [--sparse N] [--scale S|M|L|tiny]
+              [--save PATH] [--load PATH] [--generate N] [--prompt TEXT] [--temp F] [--seed N]
+              [--hybrid-model BYTE_CKPT] [--hybrid-bytes N]
 defaults: --model models/blooduck.bin --memory models/memory.txt
 "
 
@@ -79,6 +90,15 @@ priv fn load_or_fail(path: str) -> Loaded needs { std.sys.Fs } fails { CliError 
     }
 }
 
+/// Guard: byte commands need a vocab=256 checkpoint. Pointing them at a
+/// BPE checkpoint (vocab>256, tied head) would silently score/train
+/// garbage, so fail loudly and name the right command family.
+pub fn require_byte_vocab(m: Model, cmd: str) fails { CliError } {
+    if m.cfg.vocab != 256 {
+        fail CliError { message: "$cmd needs a byte (vocab=256) checkpoint, got vocab=${m.cfg.vocab}; use the *-bpe commands for BPE models" }
+    }
+}
+
 priv fn save_or_fail(path: str, m: Model, adam: Adam, with_adam: bool) needs { std.sys.Fs } fails { CliError } {
     try { save_checkpoint(path, m, adam, with_adam)? } catch {
         CheckpointError { message } => fail CliError { message: message },
@@ -91,11 +111,12 @@ priv fn cmd_init(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
         d: flag_u64(args, "--d", 192),
         layers: flag_u64(args, "--layers", 3),
         k: flag_u64(args, "--k", 128),
+        vocab: flag_u64(args, "--vocab", 256),
     }
     let m = Model.new(cfg, flag_u64(args, "--seed", 42))
     let adam = Adam.new(cfg.param_count())
     save_or_fail(path, m, adam, true)?
-    out("initialized $path d=${cfg.d} layers=${cfg.layers} k=${cfg.k} params=${cfg.param_count()}\n")?
+    out("initialized $path d=${cfg.d} layers=${cfg.layers} k=${cfg.k} vocab=${cfg.vocab} params=${cfg.param_count()}\n")?
 }
 
 priv fn cmd_train(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
@@ -108,6 +129,7 @@ priv fn cmd_train(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
     let seed = flag_u64(args, "--seed", 42)
     let holdout_frac = flag_f64(args, "--holdout-frac", 0.1)
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "train")?
     let m = loaded.model
     let adam = loaded.adam
     let data = read_data(data_path)?
@@ -136,6 +158,7 @@ priv fn cmd_eval(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
     let path = flag(args, "--model", "models/blooduck.bin")
     let data_path = flag(args, "--data", "data/tinyshakespeare.txt")
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "eval")?
     let data = read_data(data_path)?
     let split = data.len() - data.len() / 10
     let held = data.slice(split, data.len())
@@ -146,6 +169,7 @@ priv fn cmd_eval(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
 priv fn cmd_generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let path = flag(args, "--model", "models/blooduck.bin")
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "generate")?
     let prompt = flag(args, "--prompt", "ROMEO:\n")
     let n = flag_u64(args, "-n", 300)
     let temp = flag_f32(args, "--temp", 0.8f32)
@@ -163,6 +187,7 @@ priv fn cmd_teach(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
     let text = flag(args, "--text", "")
     if text.len() == 0 { fail CliError { message: "teach needs --text TEXT" } }
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "teach")?
     let m = loaded.model
     let anchor = m.params.clone()
     let rep = teach_text(mut m, anchor, text, flag_f32(args, "--lr", 0.01f32), 1.0, 0.05f32, 0.001f32)
@@ -200,6 +225,7 @@ priv fn cmd_sleep(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
     let data_path = flag(args, "--data", "data/tinyshakespeare.txt")
     let steps = flag_u64(args, "--steps", 100)
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "sleep")?
     let m = loaded.model
     let adam = loaded.adam
     let data = read_data(data_path)?
@@ -227,6 +253,7 @@ priv fn cmd_sleep(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliEr
 priv fn cmd_bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let path = flag(args, "--model", "models/blooduck.bin")
     let loaded = load_or_fail(path)?
+    require_byte_vocab(loaded.model, "bench")?
     let m = loaded.model
     let state = zeros(m.cfg.layers * m.cfg.d)
     let t0 = std.perf.now_ns()
@@ -242,7 +269,7 @@ priv fn cmd_info(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { CliErr
     let path = flag(args, "--model", "models/blooduck.bin")
     let loaded = load_or_fail(path)?
     let m = loaded.model
-    out("model=$path d=${m.cfg.d} layers=${m.cfg.layers} k=${m.cfg.k} params=${m.cfg.param_count()} step=${m.step} has_adam=${loaded.has_adam} plastic_range=${m.cfg.plastic_off()}..${m.cfg.param_count()}\n")?
+    out("model=$path d=${m.cfg.d} layers=${m.cfg.layers} k=${m.cfg.k} vocab=${m.cfg.vocab} params=${m.cfg.param_count()} step=${m.step} has_adam=${loaded.has_adam} plastic_range=${m.cfg.plastic_off()}..${m.cfg.param_count()}\n")?
 }
 
 priv fn cmd_env_train(args: [str]) needs { std.sys.Stdio } fails { CliError } {
@@ -288,6 +315,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             "init" => cmd_init(args)?,
             "train" => cmd_train(args)?,
             "stream" => cmd_stream(args)?,
+            "bpe-train" => cmd_bpe_train(args)?,
+            "stream-bpe" => cmd_stream_bpe(args)?,
+            "generate-bpe" => cmd_generate_bpe(args)?,
+            "decide-bpe" => cmd_decide_bpe(args)?,
+            "codemix" => cmd_codemix(args)?,
             "decide" => cmd_decide(args)?,
             "agent" => cmd_agent(args)?,
             "eval" => cmd_eval(args)?,

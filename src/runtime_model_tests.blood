@@ -8,7 +8,7 @@ priv fn rt_close(a: f64, b: f64, tol: f64) -> bool {
 /// Gate: tape encoder loss/grads/latent agree with hand-rolled BPTT on
 /// identical weights and data (mean over batch both sides).
 test "runtime encoder matches hand-rolled loss grads latent" {
-    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let cfg = Config { d: 16, layers: 2, k: 8, vocab: 256 }
     let m = Model.new(cfg, 99)
     let batch = 3u64
     let seq = 12u64
@@ -85,7 +85,7 @@ test "runtime mlp matches hand-rolled" {
 
 /// Gate: runtime-kernel decode step matches hand-rolled Model.step.
 test "runtime decode step matches model step" {
-    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let cfg = Config { d: 16, layers: 2, k: 8, vocab: 256 }
     let m = Model.new(cfg, 77)
     let state_a = zeros(cfg.layers * cfg.d)
     let state_b = zeros(cfg.layers * cfg.d)
@@ -106,7 +106,7 @@ test "runtime decode step matches model step" {
 /// auto-detect) preserves params exactly; corrupt BTNS1 rejected.
 test "btns1 checkpoint round-trip via converter" {
     provide { std.sys.Host } {
-    let cfg = Config { d: 16, layers: 2, k: 8 }
+    let cfg = Config { d: 16, layers: 2, k: 8, vocab: 256 }
     let m = Model.new(cfg, 55)
     m.step = 123
     let path = "/tmp/blooduck-btns-test.btns"

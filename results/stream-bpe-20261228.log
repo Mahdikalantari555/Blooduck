@@ -1,0 +1,20 @@
+stream-bpe source=data/babylm/babylm-mix.txt model=models/blooduck-bpe.bin params=1521856 vocab=2048 start_offset=8388608 bytes_seen=8388608 chunk=262144 seq=128 batch=8 lr0=0.002 jepa_aux=0.0 eval_before_nats_byte=1.4801 eval_nats_tok=5.0547 bytes_per_tok=3.415
+chunk 33 offset=8650752 loss_tok=5.2832 ema=5.3654 lr=0.000867 updates=94 bytes_per_s=2120 tokens_per_s=778
+chunk 34 offset=8912896 loss_tok=5.0591 ema=5.3348 lr=0.000856 updates=181 bytes_per_s=2090 tokens_per_s=739
+chunk 35 offset=9175040 loss_tok=4.9621 ema=5.2975 lr=0.000846 updates=264 bytes_per_s=2097 tokens_per_s=721
+chunk 36 offset=9437184 loss_tok=4.8440 ema=5.2522 lr=0.000836 updates=348 bytes_per_s=2109 tokens_per_s=717
+chunk 37 offset=9699328 loss_tok=4.9231 ema=5.2192 lr=0.000827 updates=434 bytes_per_s=2100 tokens_per_s=712
+chunk 38 offset=9961472 loss_tok=5.0592 ema=5.2032 lr=0.000818 updates=524 bytes_per_s=2068 tokens_per_s=706
+chunk 39 offset=10223616 loss_tok=4.9366 ema=5.1766 lr=0.000809 updates=612 bytes_per_s=2060 tokens_per_s=703
+chunk 40 offset=10485760 loss_tok=4.8536 ema=5.1443 lr=0.000800 updates=695 bytes_per_s=2074 tokens_per_s=704
+chunk 41 offset=10747904 loss_tok=4.9167 ema=5.1215 lr=0.000792 updates=781 bytes_per_s=2072 tokens_per_s=702
+chunk 42 offset=11010048 loss_tok=4.8936 ema=5.0987 lr=0.000784 updates=870 bytes_per_s=2057 tokens_per_s=699
+chunk 43 offset=11272192 loss_tok=4.8659 ema=5.0755 lr=0.000776 updates=959 bytes_per_s=2049 tokens_per_s=698
+stream-bpe source=data/babylm/babylm-mix.txt model=models/blooduck-bpe.bin params=1521856 vocab=2048 start_offset=11010048 bytes_seen=11010046 chunk=262144 seq=128 batch=8 lr0=0.002 jepa_aux=0.0 eval_before_nats_byte=1.4151 eval_nats_tok=4.8327 bytes_per_tok=3.415
+chunk 43 offset=11272192 loss_tok=4.8933 ema=5.0782 lr=0.000776 updates=88 bytes_per_s=820 tokens_per_s=282
+chunk 44 offset=11534336 loss_tok=4.7600 ema=5.0464 lr=0.000769 updates=178 bytes_per_s=774 tokens_per_s=269
+chunk 45 offset=11796480 loss_tok=4.7884 ema=5.0206 lr=0.000761 updates=263 bytes_per_s=771 tokens_per_s=264
+chunk 46 offset=12058624 loss_tok=4.7527 ema=4.9938 lr=0.000754 updates=349 bytes_per_s=767 tokens_per_s=261
+# stopped after chunk46 checkpoint (host slowdown ~767 B/s after VM restart); eval probe follows, killed after eval_before
+stream-bpe source=data/babylm/babylm-mix.txt model=models/blooduck-bpe.bin params=1521856 vocab=2048 start_offset=12058624 bytes_seen=12058619 chunk=262144 seq=128 batch=8 lr0=0.002 jepa_aux=0.0 eval_before_nats_byte=1.3634 eval_nats_tok=4.6563 bytes_per_tok=3.415
+# eval probe killed after eval_before=1.3634; checkpoint/state unchanged at chunk46

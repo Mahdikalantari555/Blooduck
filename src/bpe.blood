@@ -1,0 +1,335 @@
+/// Byte-level BPE tokenizer with byte fallback, Blood-native.
+/// Token ids 0..255 are raw bytes (any script round-trips, incl. Persian);
+/// merge i creates token 256+i. Text is split into chunks ending at a
+/// space/newline (trailing separator attached to the chunk) and merges
+/// never cross chunk boundaries, in training or encoding. Training is
+/// word-frequency weighted over unique chunks, deterministic (ties broken
+/// by smallest pair key). Encoding caches unique chunks.
+namespace blooduck
+
+pub struct Bpe {
+    pub merges_a: Vec<u64>
+    pub merges_b: Vec<u64>
+}
+
+pub fn Bpe.vocab(b: Bpe) -> u64 { 256 + b.merges_a.len() }
+
+pub fn Bpe.duplicate(b: Bpe) -> Bpe {
+    Bpe { merges_a: b.merges_a.clone(), merges_b: b.merges_b.clone() }
+}
+
+fn bpe_pair_key(a: u64, b: u64) -> u64 { (a << 32) | b }
+
+/// Split into chunks; a chunk ends after a space or newline byte.
+fn bpe_chunks(data: [u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for i in 0u64..data.len() {
+        cur.push(data[i])
+        if data[i] == 32u8 || data[i] == 10u8 {
+            chunks.push(cur.clone())
+            cur.truncate(0)
+        }
+    }
+    if cur.len() > 0 { chunks.push(cur) }
+    chunks
+}
+
+@overflow(wrap)
+fn fnv_bytes(data: [u8]) -> u64 {
+    let h = 1469598103934665603u64
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Open-addressing pair->count table (keys stored +1, 0 = empty).
+struct PairTable {
+    keys: Vec<u64>
+    vals: Vec<u64>
+    mask: u64
+}
+
+fn PairTable.new(cap_pow2: u64) -> PairTable {
+    let keys: Vec<u64> = []
+    let vals: Vec<u64> = []
+    for _i in 0u64..cap_pow2 { keys.push(0); vals.push(0) }
+    PairTable { keys: keys, vals: vals, mask: cap_pow2 - 1 }
+}
+
+@overflow(wrap)
+fn PairTable.add(mut t: PairTable, key: u64, delta: u64) {
+    let slot = (key * 11400714819323198485u64 >> 32) & t.mask
+    while t.keys[slot] != 0 && t.keys[slot] != key + 1 {
+        slot = (slot + 1) & t.mask
+    }
+    t.keys[slot] = key + 1
+    t.vals[slot] += delta
+}
+
+@overflow(wrap)
+fn PairTable.set(mut t: PairTable, key: u64, val: u64) {
+    let slot = (key * 11400714819323198485u64 >> 32) & t.mask
+    while t.keys[slot] != 0 && t.keys[slot] != key + 1 {
+        slot = (slot + 1) & t.mask
+    }
+    t.keys[slot] = key + 1
+    t.vals[slot] = val
+}
+
+@overflow(wrap)
+fn PairTable.get(t: PairTable, key: u64) -> u64 {
+    let slot = (key * 11400714819323198485u64 >> 32) & t.mask
+    while t.keys[slot] != 0 {
+        if t.keys[slot] == key + 1 { return t.vals[slot] }
+        slot = (slot + 1) & t.mask
+    }
+    0
+}
+
+/// Train merges on `data` up to `vocab` total tokens.
+pub fn Bpe.train(data: [u8], vocab: u64) -> Bpe {
+    // unique chunks with frequencies
+    let chunks = bpe_chunks(data)
+    let uniq_bytes: Vec<Vec<u8>> = []
+    let uniq_count: Vec<u64> = []
+    let table = PairTable.new(262144)
+    // table maps fnv(chunk) -> uniq index+1; verify bytes on hit, linear
+    // probe over uniq list on hash collision (rare, correctness first)
+    for ci in 0u64..chunks.len() {
+        let h = fnv_bytes(chunks[ci])
+        let found = table.get(h)
+        let idx = 0u64
+        let hit = false
+        if found > 0 {
+            let u = found - 1
+            if uniq_bytes[u].len() == chunks[ci].len() {
+                let same = true
+                for j in 0u64..chunks[ci].len() {
+                    if uniq_bytes[u][j] != chunks[ci][j] { same = false; break }
+                }
+                if same { idx = u; hit = true }
+            }
+            if !hit {
+                // fnv collision between distinct chunks: linear scan
+                for u2 in 0u64..uniq_bytes.len() {
+                    if uniq_bytes[u2].len() == chunks[ci].len() {
+                        let same = true
+                        for j in 0u64..chunks[ci].len() {
+                            if uniq_bytes[u2][j] != chunks[ci][j] { same = false; break }
+                        }
+                        if same { idx = u2; hit = true; break }
+                    }
+                }
+            }
+        }
+        if hit {
+            uniq_count[idx] += 1
+        } else {
+            table.set(h, uniq_bytes.len() + 1)
+            uniq_bytes.push(chunks[ci].clone())
+            uniq_count.push(1)
+        }
+    }
+    let words: Vec<Vec<u64>> = []
+    for u in 0u64..uniq_bytes.len() {
+        let toks: Vec<u64> = []
+        for j in 0u64..uniq_bytes[u].len() { toks.push(uniq_bytes[u][j].to_u64()) }
+        words.push(toks)
+    }
+    let merges_a: Vec<u64> = []
+    let merges_b: Vec<u64> = []
+    while 256 + merges_a.len() < vocab {
+        let counts = PairTable.new(262144)
+        for u in 0u64..words.len() {
+            let w = words[u]
+            if w.len() < 2 { continue }
+            for j in 0u64..(w.len() - 1) {
+                counts.add(bpe_pair_key(w[j], w[j + 1]), uniq_count[u])
+            }
+        }
+        let best_key = 0u64
+        let best_count = 0u64
+        for s in 0u64..counts.keys.len() {
+            if counts.keys[s] == 0 { continue }
+            let key = counts.keys[s] - 1
+            let c = counts.vals[s]
+            if c > best_count || (c == best_count && c > 0 && key < best_key) {
+                best_count = c
+                best_key = key
+            }
+        }
+        if best_count < 2 { break }
+        let a = best_key >> 32
+        let b = best_key & 0xFFFFFFFFu64
+        let new_id = 256 + merges_a.len()
+        merges_a.push(a)
+        merges_b.push(b)
+        for u in 0u64..words.len() {
+            let w = words[u]
+            if w.len() < 2 { continue }
+            let out: Vec<u64> = []
+            let j = 0u64
+            while j < w.len() {
+                if j + 1 < w.len() && w[j] == a && w[j + 1] == b {
+                    out.push(new_id)
+                    j += 2
+                } else {
+                    out.push(w[j])
+                    j += 1
+                }
+            }
+            words[u] = out
+        }
+    }
+    Bpe { merges_a: merges_a, merges_b: merges_b }
+}
+
+pub struct BpeEncoder {
+    pub bpe: Bpe
+    ranks: PairTable
+    cache_bytes: Vec<Vec<u8>>
+    cache_toks: Vec<Vec<u64>>
+    cache_table: PairTable
+}
+
+pub fn BpeEncoder.new(bpe: Bpe) -> BpeEncoder {
+    let ranks = PairTable.new(16384)
+    for i in 0u64..bpe.merges_a.len() {
+        // store rank+1 so get()==0 means "no merge"
+        ranks.add(bpe_pair_key(bpe.merges_a[i], bpe.merges_b[i]), i + 1)
+    }
+    BpeEncoder {
+        bpe: bpe.duplicate(),
+        ranks: ranks,
+        cache_bytes: [],
+        cache_toks: [],
+        cache_table: PairTable.new(262144),
+    }
+}
+
+fn BpeEncoder.encode_chunk(mut e: BpeEncoder, chunk: [u8]) -> Vec<u64> {
+    let h = fnv_bytes(chunk)
+    let found = e.cache_table.get(h)
+    if found > 0 {
+        let u = found - 1
+        if e.cache_bytes[u].len() == chunk.len() {
+            let same = true
+            for j in 0u64..chunk.len() {
+                if e.cache_bytes[u][j] != chunk[j] { same = false; break }
+            }
+            if same { return e.cache_toks[u].clone() }
+        }
+    }
+    let toks: Vec<u64> = []
+    for j in 0u64..chunk.len() { toks.push(chunk[j].to_u64()) }
+    while toks.len() >= 2 {
+        let best_rank = 0u64
+        let best_a = 0u64
+        let best_b = 0u64
+        let found = false
+        for j in 0u64..(toks.len() - 1) {
+            let r = e.ranks.get(bpe_pair_key(toks[j], toks[j + 1]))
+            if r > 0 && (!found || r < best_rank) {
+                found = true
+                best_rank = r
+                best_a = toks[j]
+                best_b = toks[j + 1]
+            }
+        }
+        if !found { break }
+        let new_id = 256 + (best_rank - 1)
+        let out: Vec<u64> = []
+        let j = 0u64
+        while j < toks.len() {
+            if j + 1 < toks.len() && toks[j] == best_a && toks[j + 1] == best_b {
+                out.push(new_id)
+                j += 2
+            } else {
+                out.push(toks[j])
+                j += 1
+            }
+        }
+        toks = out
+    }
+    e.cache_table.set(h, e.cache_bytes.len() + 1)
+    let owned: Vec<u8> = []
+    for j in 0u64..chunk.len() { owned.push(chunk[j]) }
+    e.cache_bytes.push(owned)
+    e.cache_toks.push(toks.clone())
+    toks
+}
+
+pub fn BpeEncoder.encode(mut e: BpeEncoder, data: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let chunks = bpe_chunks(data)
+    for ci in 0u64..chunks.len() {
+        let toks = e.encode_chunk(chunks[ci])
+        for j in 0u64..toks.len() { out.push(toks[j]) }
+    }
+    out
+}
+
+/// Byte length of each token id.
+pub fn Bpe.token_lens(b: Bpe) -> Vec<u64> {
+    let lens: Vec<u64> = []
+    for _i in 0u64..256 { lens.push(1) }
+    for i in 0u64..b.merges_a.len() {
+        lens.push(lens[b.merges_a[i]] + lens[b.merges_b[i]])
+    }
+    lens
+}
+
+pub fn Bpe.decode(b: Bpe, toks: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let stack: Vec<u64> = []
+    for ti in 0u64..toks.len() {
+        stack.truncate(0)
+        stack.push(toks[ti])
+        while stack.len() > 0 {
+            let id = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if id < 256 {
+                out.push(id.to_u8())
+            } else {
+                stack.push(b.merges_b[id - 256])
+                stack.push(b.merges_a[id - 256])
+            }
+        }
+    }
+    out
+}
+
+pub fn Bpe.save(b: Bpe, path: str) needs { std.sys.Fs } fails { CheckpointError } {
+    let s = "BPE1 vocab=${b.vocab()}\n"
+    for i in 0u64..b.merges_a.len() {
+        s.push("${b.merges_a[i]} ${b.merges_b[i]}\n")
+    }
+    try { std.sys.write_text(path, s)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot write bpe merges $path" },
+    }
+}
+
+pub fn Bpe.load(path: str) -> Bpe needs { std.sys.Fs } fails { CheckpointError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail CheckpointError { message: "cannot read bpe merges $path" },
+        std.Malformed { .. } => fail CheckpointError { message: "bpe merges not UTF-8: $path" },
+    }
+    let merges_a: Vec<u64> = []
+    let merges_b: Vec<u64> = []
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let parts = lines[li].trim().split(" ")
+        if parts.len() != 2 { continue }
+        let a = std.num.parse_u64(parts[0]) ?? 999999
+        let b = std.num.parse_u64(parts[1]) ?? 999999
+        if a == 999999 || b == 999999 { continue }
+        merges_a.push(a)
+        merges_b.push(b)
+    }
+    if merges_a.len() == 0 {
+        fail CheckpointError { message: "no merges in $path" }
+    }
+    Bpe { merges_a: merges_a, merges_b: merges_b }
+}
