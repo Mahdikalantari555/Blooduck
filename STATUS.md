@@ -1,5 +1,11 @@
 # Blooduck — Status
 
+> **CLOSED / ARCHIVED 2026-12-28 by Mahdi's direction.** Blooduck was a
+> proof of concept of Blood's power; the proof is complete. See
+> FINAL_REPORT.md for the final verdict. Continuous/daily work stopped.
+> Last GitHub push `b78b5c8`; this banner and the final report are not
+> pushed unless Mahdi approves. Nothing sent to Eva.
+
 Updated: 2026-12-26 (Phase 1 complete)
 
 ## Direction

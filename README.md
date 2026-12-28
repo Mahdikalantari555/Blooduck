@@ -1,5 +1,11 @@
 # Blooduck 🦆🩸
 
+> **Status: closed / archived (2026-12-28).** Blooduck was a proof of
+> concept of the Blood language's power, and that proof is done. Final
+> verdict and numbers: [FINAL_REPORT.md](FINAL_REPORT.md). The tensor
+> runtime continues as BloodTorch; the farm advisor lives in its own
+> project. No further work is planned here.
+
 A CPU-first **JEPA world model** written entirely in the [Blood](https://github.com/anomalyco/blood)
 programming language (toolchain pinned to **0.0.22**). No Python/Rust/C model code, no GPU,
 no network capability in the CLI (caps: Env/Fs/Stdio only).
